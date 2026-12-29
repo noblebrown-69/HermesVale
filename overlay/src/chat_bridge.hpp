@@ -1,8 +1,7 @@
-// Chat-log bridge: picks up questions typed in the in-game HermesVale panel.
+// Chat-log bridge: legacy fallback for tagged chat lines ("[HV:<bot>] <question>").
 //
-// The addon cannot reach the network, so on Enter it whispers a tagged line to
-// the player's own character ("[HV:<bot>] <question>"). With chat logging on,
-// the client writes that line to Logs/WoWChatLog.txt. This tailer reads new
+// The addon no longer sends chat; questions are typed on the desktop HUD.
+// This tailer reads new
 // lines, keeps only tagged lines sent by the player's own character, and hands
 // the question to the bot router. Read-only: nothing is written to the game.
 

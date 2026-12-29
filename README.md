@@ -54,7 +54,17 @@ Need help wiring your Hermes agent? Open [docs/setup-prompts.md](docs/setup-prom
 ./build/hermesvale --watch-wow
 ```
 
-In WoW, type `/reload`, click the teal **H** icon on the minimap ring (or run `/hv`), type a question, and press Enter. Press **`Ctrl+Shift+H`** to toggle the HUD.
+In WoW, type `/reload`. Press **`Ctrl+Shift+H`** to show or hide the HUD. Click the teal **H** icon on the minimap ring (or run `/hv`) to open the in-game quest panel.
+
+## Asking your Hermes Agent (v0.1.1)
+
+Press **Ctrl+Shift+H**. The HUD expands if it was collapsed and puts the cursor in its input box. Type the question and press **Enter**. The HUD sends it directly to your configured local Hermes Agent (or through the configured Discord fallback), with your character, zone, coordinates, and quest log, and shows the answer. The HUD has to be running: start it with `hermesvale --watch-wow`, or see [scripts/autostart](scripts/autostart) for login auto-start.
+
+The in-game panel searches bundled quests. Type a quest, NPC, or place, for example Mankrik, to see locations from the addon's own data.
+
+HermesVale v0.1.0 whispered a tagged question to your own character so the HUD could read it from the chat log. On WoW Forever the server rejects that whisper ("No player named ... is currently playing."), and the client writes the chat log to disk in bursts several minutes apart. Since v0.1.1 the panel sends no chat. Pressing Enter there, or typing `/hv ask`, shows how to ask on the HUD. The HUD still reads tagged lines from the chat log if any arrive, for example from a custom channel.
+
+Drag the grip in the panel's bottom-right corner to resize it between 320x250 and 800x760. Its size and position are saved per account, and the result rows reflow to fit.
 
 ## In-Game Commands
 
@@ -64,6 +74,8 @@ In WoW, type `/reload`, click the teal **H** icon on the minimap ring (or run `/
 | `/hv bot [name]` | Show or switch the active bot (right-clicking the minimap icon also cycles bots) |
 | `/hv opacity [10-100]` | Adjust panel opacity (default 30%) |
 | `/hv minimap` | Restore the minimap button on the ring edge |
+| `/hv find <text>` | Search bundled quests |
+| `/hv ask [question]` | Show how to ask the selected bot on the HUD |
 | `/hv status` | Print current character snapshot status |
 
 ## CLI Flags

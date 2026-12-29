@@ -1,8 +1,8 @@
 ## Interface: 16001
 ## Title: HermesVale
-## Notes: Companion addon for the HermesVale overlay. Ask your local Hermes Agent from the in-game panel; the answer shows on the HUD.
+## Notes: Companion addon for the HermesVale overlay. Search bundled quests in game; ask your local Hermes Agent from the desktop HUD with Ctrl+Shift+H.
 ## Author: noblebrown-69
-## Version: 0.1.0
+## Version: 0.1.1
 ## X-License: MIT
 ## SavedVariables: HermesValeDB
 

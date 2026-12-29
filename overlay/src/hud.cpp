@@ -380,8 +380,9 @@ const BotProfile& botForGameQuestion(App& app, const std::string& id) {
     return app.bot();
 }
 
-// Chat-log bridge: questions typed in the in-game panel arrive as tagged
-// whispers in Logs/WoWChatLog.txt. Route each to the chosen persona.
+// Chat-log bridge: tagged questions that reach Logs/WoWChatLog.txt (for
+// example from a custom channel) are routed to the chosen persona. The HUD
+// input box, focused by the show/hide hotkey, is the primary way to ask.
 void pollGameChat(App& app) {
     if (!app.chatLog) return;
     const std::vector<std::string> lines = app.chatLog->poll();
@@ -954,9 +955,9 @@ void drawInput(App& app) {
     bool send = ImGui::InputTextWithHint("##ask", "Ask a question or /wowhead, /ah, /quest, /help...", app.input, sizeof app.input,
                                          ImGuiInputTextFlags_EnterReturnsTrue);
     ImGui::SameLine(0, 8);
-    ImGui::PushStyleColor(ImGuiCol_Button, rgb(0x5a, 0x3a, 0x1c));
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, rgb(0x74, 0x49, 0x22));
-    ImGui::PushStyleColor(ImGuiCol_ButtonActive, rgb(0x8a, 0x55, 0x26));
+    ImGui::PushStyleColor(ImGuiCol_Button, rgb(0x1f, 0x4a, 0x41));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, rgb(0x2a, 0x62, 0x55));
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive, rgb(0x34, 0x73, 0x64));
     ImGui::PushStyleColor(ImGuiCol_Text, kGold);
     if (ImGui::Button("Send", ImVec2(sendW, 0))) send = true;
     ImGui::PopStyleColor(4);
@@ -978,6 +979,51 @@ void drawResizeGrip(App& app) {
         const float o = 5.0f + i * 4.0f;
         dl->AddLine(ImVec2(wp.x + ww - o, wp.y + wh - 4), ImVec2(wp.x + ww - 4, wp.y + wh - o), c, 1.2f);
     }
+}
+
+
+#if defined(__linux__)
+#include <SDL_syswm.h>
+#include <dlfcn.h>
+#endif
+
+// Ask the X11 window manager to activate the HUD, so typing goes to its input
+// box right after the hotkey. SDL_RaiseWindow alone may not take focus from a
+// fullscreen game. Uses libX11 via dlopen; does nothing elsewhere.
+void activateX11Window(SDL_Window* win) {
+#if defined(__linux__)
+    SDL_SysWMinfo info;
+    SDL_VERSION(&info.version);
+    if (!SDL_GetWindowWMInfo(win, &info) || info.subsystem != SDL_SYSWM_X11) return;
+    struct ClientMsg {
+        int type; unsigned long serial; int send_event; void* display;
+        unsigned long window; unsigned long message_type; int format; long data[5];
+    };
+    union Event { int type; ClientMsg xclient; long pad[24]; };
+    void* lib = dlopen("libX11.so.6", RTLD_LAZY);
+    if (!lib) return;
+    auto root_fn = reinterpret_cast<unsigned long (*)(void*)>(dlsym(lib, "XDefaultRootWindow"));
+    auto atom_fn = reinterpret_cast<unsigned long (*)(void*, const char*, int)>(dlsym(lib, "XInternAtom"));
+    auto send_fn = reinterpret_cast<int (*)(void*, unsigned long, int, long, Event*)>(dlsym(lib, "XSendEvent"));
+    auto flush_fn = reinterpret_cast<int (*)(void*)>(dlsym(lib, "XFlush"));
+    if (root_fn && atom_fn && send_fn && flush_fn) {
+        void* dpy = info.info.x11.display;
+        const unsigned long root = root_fn(dpy);
+        Event ev{};
+        ev.xclient.type = 33;  // ClientMessage
+        ev.xclient.display = dpy;
+        ev.xclient.window = info.info.x11.window;
+        ev.xclient.message_type = atom_fn(dpy, "_NET_ACTIVE_WINDOW", 0);
+        ev.xclient.format = 32;
+        ev.xclient.data[0] = 1;  // source: application
+        ev.xclient.data[1] = 0;  // CurrentTime
+        send_fn(dpy, root, 0, (1L << 20) | (1L << 19), &ev);
+        flush_fn(dpy);
+    }
+    dlclose(lib);
+#else
+    (void)win;
+#endif
 }
 
 void drawFrame(App& app, ImFont* bold, double nowSeconds) {
@@ -1196,6 +1242,13 @@ int runHud(const HudOptions& opts) {
         if (show) {
             SDL_ShowWindow(app.window);
             SDL_RaiseWindow(app.window);
+            activateX11Window(app.window);
+            // Ready to type: expand if collapsed and put the caret in the input.
+            if (app.collapsed) {
+                app.collapsed = false;
+                SDL_SetWindowSize(app.window, app.expandedW, app.expandedH);
+            }
+            app.focusInput = true;
         } else {
             SDL_HideWindow(app.window);
         }
