@@ -19,7 +19,7 @@ A lean, read-only **World of Warcraft: Forever** companion addon and desktop HUD
 ```bash
 cmake -S overlay -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j"$(nproc)"
-./build/hermesvale --self-test --config config.example.ini
+tools/run-bounded.sh -- ./build/hermesvale --self-test --config config.example.ini
 ```
 
 **Windows (MSVC):**
@@ -102,6 +102,31 @@ Drag the grip in the panel's bottom-right corner to resize it between 320x250 an
 - `--toggle`: Toggle a running HUD instance (useful for desktop shortcuts).
 - `--install-addon [--force]`: Install `addon/HermesVale` into your WoW Forever `Interface/AddOns` folder and sync `BotList.lua` from `config.ini`.
 - `--self-test [--config <path>]`: Run offline unit tests (zero network).
+
+## Testing
+
+On Linux, run every ad-hoc GUI or AppImage QA launch on an **isolated display**
+(never your active desktop) through the bounded launcher:
+
+```bash
+tools/run-bounded.sh --timeout 120 -- <binary> --config <test-config>
+```
+
+Use a separate test config based on `config.example.ini`, with a unique filename
+such as `/tmp/hermesvale-qa.ini`. The launcher stops the whole process group when the
+command exits, the timeout expires, or the launcher is interrupted, including
+child processes of AppImage runtimes. Run it in the foreground and do not nest
+calls. Use the normal launch command for your everyday HUD.
+
+To check for leftovers before and after a test, pass only that unique test
+config path to `--pattern`:
+
+```bash
+tools/run-bounded.sh --timeout 120 --pattern '/tmp/hermesvale-qa[.]ini' -- ./build/hermesvale --config /tmp/hermesvale-qa.ini
+```
+
+Do not use a broad `--pattern hermesvale` on a machine running the live HUD,
+because it also matches the live HUD.
 
 ## License
 

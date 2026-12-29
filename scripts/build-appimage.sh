@@ -14,7 +14,7 @@ cmake --build "${BUILD_DIR}" -j"$(nproc)"
 
 VERSION="$("${BUILD_DIR}/hermesvale" --version | awk '{print $2}')"
 echo "==> Verifying self-test for v${VERSION}"
-"${BUILD_DIR}/hermesvale" --self-test --config "${REPO_ROOT}/config.example.ini"
+"${REPO_ROOT}/tools/run-bounded.sh" -- "${BUILD_DIR}/hermesvale" --self-test --config "${REPO_ROOT}/config.example.ini"
 
 echo "==> Staging AppDir at ${APPDIR}"
 rm -rf "${APPDIR}"
