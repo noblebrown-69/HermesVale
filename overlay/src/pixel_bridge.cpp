@@ -35,7 +35,7 @@ bool decodePixelFrame(const std::vector<std::uint8_t>& b, PixelFrame& out) {
     if (b.size() < 9 + len + 2) return false;
     const std::uint16_t want = static_cast<std::uint16_t>((b[9 + len] << 8) | b[10 + len]);
     if (crc16ccitt(b.data(), 9 + len) != want) return false;
-    if (b[3] < 1 || b[3] > 6 || b[7] == 0 || b[6] >= b[7]) return false;
+    if (b[3] < 1 || b[3] > 7 || b[7] == 0 || b[6] >= b[7]) return false;
     out.type = static_cast<PixelMsgType>(b[3]);
     out.seq = b[4];
     out.bot = b[5];
@@ -112,6 +112,7 @@ bool parseMessage(const PixelFrame& f, PixelMessage& out) {
         }
     }
     if (f.type == PixelMsgType::Question) out.text = p.size() > 8 ? p.substr(8) : std::string();
+    if (f.type == PixelMsgType::LiveState) out.text = p;
     if (f.type == PixelMsgType::Nudge && p.size() >= 4) {
         out.nudgeX = static_cast<std::int16_t>(u16(0));
         out.nudgeY = static_cast<std::int16_t>(u16(2));

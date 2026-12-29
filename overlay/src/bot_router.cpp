@@ -297,6 +297,14 @@ bool parseAppConfig(const std::string& text, AppConfig& out, std::string& error)
             out.wowRoot = value;
         } else if (key == "watch_mode") {
             out.watchMode = parseBool(value, out.watchMode);
+        } else if (key == "journal_dir") {
+            out.journalDir = value;
+        } else if (key == "death_tips") {
+            out.deathTips = parseBool(value, true);
+        } else if (key == "debrief") {
+            out.debrief = parseBool(value, true);
+        } else if (key == "debrief_idle_minutes") {
+            out.debriefIdleMinutes = std::clamp(std::atoi(value.c_str()), 2, 240);
         } else if (key == "auto_wowhead") {
             out.autoWowhead = parseBool(value, out.autoWowhead);
         } else if (key == "builtin_bots") {
@@ -600,7 +608,8 @@ std::string slashHelpText() {
            "  /wowhead <query>   search Wowhead Classic (alias: /wh)\n"
            "  /ah <item>         look up Auction House price\n"
            "  /quest             summarize active quests with Wowhead links\n"
-           "  /combat            summarize recent combat log events\n"
+           "  /combat            summarize this session's combat\n"
+           "  /debrief           have your local Hermes bot review this session and remember lessons\n"
            "  /status            show character, zone, bags, money, and links";
 }
 
@@ -859,6 +868,38 @@ std::vector<QuestEntry> loadQuestData(const LookupConfig& lookupCfg) {
     return {};
 }
 
+void attachTracker(CombatTracker& t, const AppConfig& cfg, const LookupConfig& lookup) {
+    std::string profile, keyFile;
+    for (const auto& b : cfg.bots)
+        if (b.id == cfg.activeBot && b.kind == BotKind::HermesLocal) { profile = b.profile.empty() ? "default" : b.profile; keyFile = b.apiKeyFile; }
+    t.configure(resolveJournalDir(cfg.journalDir, profile, keyFile), loadQuestData(lookup));
+}
+
+void fillTracked(const CombatTracker& t, GameContext& ctx) {
+    ctx.tracked = true;
+    if (t.view().valid) { ctx.snapshot = t.view(); ctx.hasSnapshot = true; }
+    ctx.combatSummary = t.summary();
+    ctx.journalRef = t.journalRef();
+}
+
+bool prepareDebrief(CombatTracker& t, const BotProfile& bot, bool automatic, GameContext& ctx, std::string& text) {
+    if (bot.kind != BotKind::HermesLocal) { text = "Debriefs need a local Hermes bot with memory."; return false; }
+    if (!t.worthDebrief(automatic)) {
+        text = t.debriefed() ? "This session was already debriefed." : "Nothing to debrief yet: no combat recorded this session.";
+        return false;
+    }
+    text = t.debriefPrompt();
+    t.setDebriefed(true);
+    t.save();
+    fillTracked(t, ctx);
+    ctx.debrief = true;
+    ctx.recentCombat.clear();
+    ctx.combatSummary.clear();
+    ctx.snapshot.quests.clear();
+    ctx.snapshotAge.clear();
+    return true;
+}
+
 std::string buildContextBlock(const GameContext& ctx) {
     std::ostringstream o;
     o << "[WoW Forever context]\n";
@@ -882,11 +923,12 @@ std::string buildContextBlock(const GameContext& ctx) {
             o << buf;
         }
         o << "\n";
-        o << "Active quests (" << s.quests.size() << "):\n";
+        if (!ctx.debrief) o << "Active quests (" << s.quests.size() << "):\n";
         for (const auto& q : s.quests) {
             o << "- " << q.title;
             if (q.level) o << " [L" << q.level << "]";
-            if (q.complete) o << " (complete)";
+            if (q.complete) o << " (complete" << (ctx.tracked && !q.turnIn.empty() ? ": " + q.turnIn : std::string()) << ")";
+            else if (!q.objectives.empty()) o << ": " << questProgress(q);
             o << "\n";
         }
         if (s.hasBags) {
@@ -898,6 +940,13 @@ std::string buildContextBlock(const GameContext& ctx) {
         o << "Character: no addon snapshot found (install the companion addon and /reload)\n";
     }
     if (!ctx.logZone.empty()) o << "Combat-log zone: " << ctx.logZone << "\n";
+    if (ctx.tracked) {
+        if (!ctx.combatSummary.empty()) o << "Combat this session:\n" << ctx.combatSummary;
+        if (!ctx.journalRef.empty() && !ctx.debrief)
+            o << "Combat history (what has been killing me, where I level fastest, dungeon readiness): use your memory and "
+              << "search " << ctx.journalRef << " for \"killed by\", \"Leveling in\", \"Session\" or a mob name.\n";
+        return o.str();
+    }
     if (ctx.recentCombat.empty()) {
         o << "Recent combat: none" << (ctx.logFound ? "" : " (no combat log; /combatlog enables it)") << "\n";
     } else {
@@ -1085,8 +1134,8 @@ void BotWorker::run() {
             reply.ok = true;
             reply.text = demoAnswer(job.question, job.ctx);
         } else if (job.bot.kind == BotKind::HermesLocal) {
-            std::string enrichedCtx = matchQuestReferences(loadQuestData(job.lookupCfg), job.question) + "\n" + job.contextBlock;
-            if (job.lookupCfg.autoWowhead) {
+            std::string enrichedCtx = job.ctx.debrief ? job.contextBlock : matchQuestReferences(loadQuestData(job.lookupCfg), job.question) + "\n" + job.contextBlock;
+            if (job.lookupCfg.autoWowhead && !job.ctx.debrief) {
                 const std::string q = extractLookupQuery(job.question);
                 if (!q.empty()) {
                     const WowheadResult wh = lookupWowhead(q, 2, 5);

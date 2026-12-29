@@ -4,6 +4,9 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <ctime>
 
 namespace fs = std::filesystem;
 
@@ -25,6 +28,41 @@ std::string unquote(std::string s) {
     if (s.size() >= 2 && s.front() == '"' && s.back() == '"') s = s.substr(1, s.size() - 2);
     if (s == "nil") s.clear();
     return s;
+}
+
+long long toInt(const std::string& s) { return std::strtoll(s.c_str(), nullptr, 10); }
+unsigned toHex(const std::string& s) { return static_cast<unsigned>(std::strtoul(s.c_str(), nullptr, 16)); }
+bool isGuid(const std::string& s) {
+    if (s == "0000000000000000") return true;
+    return !s.empty() && s[0] >= 'A' && s[0] <= 'Z' && s.find('-') != std::string::npos;
+}
+// "12/29/2026 00:14:07.805-7" or "12/29 00:14:07.805" (local time, this year)
+long long stampEpoch(const std::string& stamp) {
+    int mo = 0, d = 0, y = 0, h = 0, mi = 0, sec = 0, used = 0;
+    if (std::sscanf(stamp.c_str(), "%d/%d/%d %d:%d:%d%n", &mo, &d, &y, &h, &mi, &sec, &used) != 6) {
+        y = 0;
+        if (std::sscanf(stamp.c_str(), "%d/%d %d:%d:%d%n", &mo, &d, &h, &mi, &sec, &used) != 5) return 0;
+    }
+    if (mo < 1 || mo > 12 || d < 1 || d > 31) return 0;
+    if (y && y < 100) y += 2000;
+    std::size_t i = static_cast<std::size_t>(used);
+    if (i < stamp.size() && stamp[i] == '.')
+        for (++i; i < stamp.size() && stamp[i] >= '0' && stamp[i] <= '9';) ++i;
+    if (y >= 1970 && i < stamp.size() && (stamp[i] == '+' || stamp[i] == '-')) {
+        const int yy = y - (mo <= 2), era = yy / 400, yoe = yy - era * 400;
+        const int doy = (153 * (mo + (mo > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+        const long long days = era * 146097LL + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468;
+        return days * 86400 + h * 3600 + mi * 60 + sec - static_cast<long long>(std::strtod(stamp.c_str() + i, nullptr) * 3600);
+    }
+    std::tm tm{};
+    tm.tm_mon = mo - 1; tm.tm_mday = d; tm.tm_hour = h; tm.tm_min = mi; tm.tm_sec = sec; tm.tm_isdst = -1;
+    if (!y) {
+        const std::time_t now = std::time(nullptr);
+        const std::tm* cur = std::localtime(&now);
+        y = cur ? cur->tm_year + 1900 - (mo > cur->tm_mon + 2 ? 1 : 0) : 2026;
+    }
+    tm.tm_year = y - 1900;
+    return static_cast<long long>(std::mktime(&tm));
 }
 
 }  // namespace
@@ -79,6 +117,46 @@ bool parseCombatLogLine(const std::string& line, CombatEvent& out) {
     out.raw = line.size() > kMaxLine ? line.substr(0, kMaxLine) : line;
     while (!out.raw.empty() && (out.raw.back() == '\r' || out.raw.back() == '\n')) out.raw.pop_back();
     return !out.event.empty();
+}
+
+CombatDetail decodeCombatEvent(const CombatEvent& e) {
+    CombatDetail c;
+    const auto sep = e.raw.find("  ");
+    if (sep == std::string::npos) return c;
+    c.epoch = stampEpoch(e.raw.substr(0, sep));
+    const auto body = e.raw.find_first_not_of(' ', sep);
+    if (body == std::string::npos) return c;
+    const auto f = splitCombatFields(e.raw.substr(body));
+    if (f.size() < 9) return c;
+    c.srcGuid = f[1]; c.srcFlags = toHex(f[3]);
+    c.dstGuid = f[5]; c.dstFlags = toHex(f[7]);
+    const std::string& ev = e.event;
+    const bool swing = ev.rfind("SWING_", 0) == 0, env = ev == "ENVIRONMENTAL_DAMAGE";
+    const bool prefixed = ev.rfind("SPELL_", 0) == 0 || ev.rfind("RANGE_", 0) == 0 || ev == "DAMAGE_SHIELD" || ev == "DAMAGE_SPLIT";
+    std::size_t i = prefixed ? 12 : 9;
+    if ((!swing && !env && !prefixed) || f.size() < i) return c;
+    c.spell = prefixed ? unquote(f[10]) : swing ? "Melee" : "";
+    if (i < f.size() && isGuid(f[i])) {  // advanced block: guid, owner, hp, maxHp, ..., x, y, map, facing, level
+        auto isFloat = [&](std::size_t k) { return k < f.size() && f[k].find('.') != std::string::npos; };
+        std::size_t x = i + 4;
+        while (x < f.size() && x < i + 22 && !(isFloat(x) && isFloat(x + 1))) ++x;
+        if (!isFloat(x) || !isFloat(x + 1) || x + 4 >= f.size()) return c;
+        c.infoGuid = f[i]; c.ownerGuid = f[i + 1];
+        c.hp = toInt(f[i + 2]); c.maxHp = toInt(f[i + 3]);
+        c.level = static_cast<int>(toInt(f[x + 4]));
+        i = x + 5;
+    }
+    if (env && i < f.size()) c.spell = unquote(f[i++]);
+    if (i >= f.size()) return c;
+    c.damage = ev == "SWING_DAMAGE" || ev == "SPELL_DAMAGE" || ev == "SPELL_PERIODIC_DAMAGE" ||
+               ev == "RANGE_DAMAGE" || ev == "DAMAGE_SHIELD" || ev == "DAMAGE_SPLIT" || env;
+    if (!c.damage) return c;
+    c.amount = toInt(f[i]);
+    // Newer layouts insert baseAmount after amount.
+    const std::size_t n = f.size() - i - ((f.back() == "ST" || f.back() == "AOE") ? 1 : 0);
+    const std::size_t crit = i + (n >= 10 ? 7 : 6);
+    c.crit = crit < f.size() && f[crit] == "1";
+    return c;
 }
 
 CombatLogTail::CombatLogTail(fs::path logsDir, std::size_t capacity)
@@ -150,6 +228,7 @@ std::size_t CombatLogTail::readAppended() {
             const auto fields = splitCombatFields(ev.raw.substr(ev.raw.find("  ") + 2));
             if (fields.size() > 2 && !unquote(fields[2]).empty()) zone_ = unquote(fields[2]);
         }
+        if (sink_) sink_(ev);
         ring_.push_back(std::move(ev));
         if (ring_.size() > capacity_) ring_.pop_front();
         ++added;

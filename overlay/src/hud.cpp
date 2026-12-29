@@ -1,4 +1,5 @@
 #include "hud.hpp"
+#include "app_icon.hpp"
 
 #include <SDL.h>
 #include <SDL_opengl.h>
@@ -182,6 +183,15 @@ void preferArgbVisual() {
 
 
 
+void setAppIcon(SDL_Window* w) {
+    SDL_Surface* icon = SDL_CreateRGBSurfaceWithFormatFrom(
+        const_cast<unsigned char*>(kAppIconRGBA), kAppIconSize, kAppIconSize, 32,
+        kAppIconSize * 4, SDL_PIXELFORMAT_RGBA32);
+    if (!icon) return;
+    SDL_SetWindowIcon(w, icon);
+    SDL_FreeSurface(icon);
+}
+
 void applyTheme(float surfaceAlpha) {
     ImGuiStyle& s = ImGui::GetStyle();
     s.WindowRounding = 10.0f;
@@ -253,7 +263,7 @@ const char* kDemoSavedVars = R"LUA(
 HermesValeDB = {
 	["version"] = "0.1.0",
 	["reason"] = "ZONE_CHANGED_NEW_AREA",
-	["updated"] = 1798480200,
+	["updated"] = 0,
 	["character"] = {
 		["name"] = "Tharok",
 		["realm"] = "Blackrock",
@@ -281,6 +291,7 @@ HermesValeDB = {
 			["title"] = "Disrupt the Attacks",
 			["questID"] = 871,
 			["level"] = 25,
+			["objectives"] = { { ["text"] = "Razormane Water Seeker slain: 3/8", ["type"] = "monster", ["have"] = 3, ["need"] = 8 } },
 			["complete"] = false,
 		}, -- [2]
 		{
@@ -383,6 +394,10 @@ struct App {
 
     bool watchMode = false;
     GameWatcher watcher;
+    CombatTracker tracker;
+    double lastJournal = 0.0;
+    std::uint64_t debriefId = 0;
+    std::string skipped;
     double copiedUntil = 0.0;
 
     float opacity = 0.90f;
@@ -437,6 +452,25 @@ struct App {
 
 GameContext currentContext(const App& app);
 
+// Sends the once-per-session learning turn. Returns 0 and fills why when skipped.
+std::uint64_t sendDebrief(App& app, const BotProfile& bot, bool automatic, std::string& why) {
+    GameContext c;
+    if (!prepareDebrief(app.tracker, bot, automatic, c, why)) return 0;
+    std::cout << "debrief: sending " << why.size() << " chars (" << (automatic ? "auto" : "manual") << ") to " << bot.name << std::endl;
+    app.debriefId = app.worker->ask(bot, why, c, app.lookupConfig(), app.config.discord);
+    return app.debriefId;
+}
+
+void finishSession(App& app) {
+    std::string why;
+    if (!app.opts.demoState && app.config.debrief && sendDebrief(app, app.bot(), true, why))
+        app.chat.push_back({ChatEntry::Who::Bot, app.bot().name, "", true, app.debriefId, {}, {}, static_cast<double>(SDL_GetTicks64()) / 1000.0});
+    app.tracker.setDebriefed(true);
+    app.tracker.endSession();
+}
+
+bool isDebrief(const std::string& q) { std::string cmd, arg; return parseSlashCommand(q, cmd, arg) && cmd == "debrief"; }
+
 void refreshSources(App& app, bool force, double nowSeconds) {
     std::string root = app.opts.wowRoot.empty() ? app.config.wowRoot : app.opts.wowRoot;
     const Discovery d = discover(root);
@@ -445,6 +479,14 @@ void refreshSources(App& app, bool force, double nowSeconds) {
         app.foreverDir = d.foreverDir;
         app.tail = d.foreverDir.empty() ? nullptr
                                         : std::make_unique<CombatLogTail>(d.foreverDir / "Logs");
+        const long long nowT = static_cast<long long>(std::time(nullptr));
+        if (app.opts.demoState) app.tracker.configure({}, loadQuestData(app.lookupConfig()));
+        else {
+            attachTracker(app.tracker, app.config, app.lookupConfig());
+            // Replay recent history only while WoW runs; otherwise wait for new lines.
+            app.tracker.setNotBefore(wowIsRunning() ? nowT - 4 * 3600 : nowT);
+        }
+        if (app.tail) app.tail->setSink([t = &app.tracker](const CombatEvent& e) { t->feed(e); });
         if (!d.foreverDir.empty()) {
             app.answersStore.loadIfPresent(d.foreverDir / "Interface" / "AddOns" / "HermesVale" / "Answers.lua");
         }
@@ -461,27 +503,57 @@ void refreshSources(App& app, bool force, double nowSeconds) {
             app.snapshotTime = t;
             const SnapshotResult r = loadSavedVariables(app.snapshotPath);
             app.hasSnapshot = r.ok;
-            if (r.ok) app.snapshot = r.snapshot;
+            if (r.ok) {
+                app.snapshot = r.snapshot;
+                app.tracker.setSnapshot(r.snapshot);
+            }
         }
         app.snapshotAge = ageString(app.snapshotTime);
     } else {
         app.hasSnapshot = false;
     }
-    if (app.tail) app.tail->poll();
-
-    if (app.watchMode) {
-        const std::uint64_t totalLines = app.tail ? app.tail->totalLines() : 0;
-        const auto alerts = app.watcher.update(currentContext(app), totalLines, nowSeconds);
-        for (const auto& a : alerts) {
-            ChatEntry ce;
-            ce.who = ChatEntry::Who::Alert;
-            ce.speaker = a.title;
-            ce.text = a.detail;
-            ce.badge = watchKindLabel(a.kind);
-            ce.askPrompt = a.askPrompt;
-            app.chat.push_back(std::move(ce));
-            app.scrollToBottom = true;
+    const long long wall = static_cast<long long>(std::time(nullptr));
+    if (app.tail) {
+        if (force) app.tracker.setLive(false);
+        app.tail->poll();
+        if (force) while (app.tail->poll()) {}
+        app.tracker.setLive(true);
+    }
+    if (!app.opts.demoState) {
+        app.tracker.tick(wall);
+        const long long last = app.tracker.lastActivity();
+        if (last && wall - last > app.config.debriefIdleMinutes * 60LL) {
+            // Replayed history that went idle before the HUD started ends silently.
+            if (force) { app.tracker.setDebriefed(true); app.tracker.endSession(); }
+            else finishSession(app);
         }
+        if (nowSeconds - app.lastJournal >= 300 || (app.lastJournal == 0 && nowSeconds > 5)) {
+            app.lastJournal = nowSeconds;
+            if (app.tracker.save()) std::cout << "journal: wrote " << app.tracker.journalPath().string() << std::endl;
+        }
+    }
+
+    // Deaths show by default; every other tip needs Watch mode.
+    auto insights = app.tracker.takeInsights();
+    if (!app.watchMode) {
+        if (!app.config.deathTips) insights.clear();
+        std::erase_if(insights, [](const Insight& i) { return !i.death; });
+        if (insights.empty()) return;
+    }
+    const std::uint64_t totalLines = app.tail ? app.tail->totalLines() : 0;
+    GameContext c2 = app.watchMode ? currentContext(app) : GameContext{};
+    c2.tracked = true;
+    c2.insights = std::move(insights);
+    for (const auto& a : app.watcher.update(c2, totalLines, nowSeconds)) {
+        if (a.kind == WatchKind::PlayerDeath || a.kind == WatchKind::Danger) std::cout << "tip: " << a.title << ": " << a.detail << std::endl;
+        ChatEntry ce;
+        ce.who = ChatEntry::Who::Alert;
+        ce.speaker = a.title;
+        ce.text = a.detail;
+        ce.badge = watchKindLabel(a.kind);
+        ce.askPrompt = a.askPrompt;
+        app.chat.push_back(std::move(ce));
+        app.scrollToBottom = true;
     }
 }
 
@@ -496,7 +568,16 @@ GameContext currentContext(const App& app) {
         c.logZone = app.tail->zone();
         for (const auto& e : app.tail->recent()) c.recentCombat.push_back(e);
     }
+    fillTracked(app.tracker, c);
     return c;
+}
+
+std::uint64_t askBot(App& app, const BotProfile& bot, const std::string& q) {
+    if (!isDebrief(q)) return app.worker->ask(bot, q, currentContext(app), app.lookupConfig(), app.config.discord);
+    std::string why;
+    const std::uint64_t id = sendDebrief(app, bot, false, why);
+    if (!id) app.skipped = why;
+    return id;
 }
 
 void submit(App& app, const std::string& text) {
@@ -508,9 +589,10 @@ void submit(App& app, const std::string& text) {
     if (q.empty()) return;
     const double nowSec = static_cast<double>(SDL_GetTicks64()) / 1000.0;
     app.chat.push_back({ChatEntry::Who::User, "You", q, false, 0, {}, {}, 0.0});
-    const std::uint64_t id = app.worker->ask(app.bot(), q, currentContext(app), app.lookupConfig(), app.config.discord);
+    const std::uint64_t id = askBot(app, app.bot(), q);
+    if (!id) { app.chat.push_back({ChatEntry::Who::Note, "Overlay", app.skipped, false, 0, {}, {}, 0.0}); app.scrollToBottom = true; return; }
     std::string cmd, arg;
-    const std::string speaker = parseSlashCommand(q, cmd, arg)
+    const std::string speaker = parseSlashCommand(q, cmd, arg) && cmd != "debrief"
                                     ? ((cmd == "wowhead" || cmd == "wh" || cmd == "ah" || cmd == "price")
                                            ? "Lookup"
                                            : "Overlay")
@@ -595,13 +677,24 @@ void pollGameChat(App& app) {
             app.lastDockPoll = -10.0;
             std::cout << "pixel-bridge: dock nudge " << msg.nudgeX << "," << msg.nudgeY << std::endl;
             return;
+        case PixelMsgType::LiveState:
+            app.tracker.applyLiveState(msg.text, static_cast<long long>(std::time(nullptr)));
+            std::cout << "pixel-bridge: live state" << std::endl;
+            return;
         case PixelMsgType::Question:
             break;
     }
     if (msg.text.empty()) return;
     const BotProfile& bot = botForPixelIndex(app, msg.bot);
     app.chat.push_back({ChatEntry::Who::User, "You (in game)", msg.text, false, 0, {}, {}, 0.0, true});
-    const std::uint64_t id = app.worker->ask(bot, msg.text, currentContext(app), app.lookupConfig(), app.config.discord);
+    const std::uint64_t id = askBot(app, bot, msg.text);
+    if (!id) {
+        app.chat.push_back({ChatEntry::Who::Note, bot.name, app.skipped, false, 0, {}, {}, 0.0, true});
+        app.scrollToBottom = app.dockScrollToBottom = true;
+        if (msg.rect.valid) { app.dockRect = msg.rect; app.dockPanelOpen = true; app.lastDockPoll = -10.0; }
+        else app.showForGameQuestion = true;
+        return;
+    }
     char tag[8];
     std::snprintf(tag, sizeof(tag), "%02x", static_cast<unsigned>(msg.seq));
     app.pendingGameAsks[id] = App::PendingGameAsk{tag, bot.id, bot.name, msg.text};
@@ -626,6 +719,7 @@ void collectReplies(App& app) {
     std::vector<BotReply> replies;
     app.worker->collect(replies);
     for (const auto& r : replies) {
+        if (r.id == app.debriefId && !r.ok) app.tracker.setDebriefed(false);
         for (auto& e : app.chat) {
             if (e.pending && e.requestId == r.id) {
                 e.pending = false;
@@ -1013,12 +1107,13 @@ void drawContextDetails(App& app) {
     ImGui::SetCursorPosX(kPad);
     ImGui::PushStyleColor(ImGuiCol_ChildBg, col(kPanel, 0.55f));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10, 8));
-    ImGui::BeginChild("##ctxDetails", ImVec2(ww - kPad * 2, 150), ImGuiChildFlags_Borders,
+    ImGui::BeginChild("##ctxDetails", ImVec2(ww - kPad * 2, app.tracker.summary().empty() && app.tracker.view().quests.empty() ? 150 : 230), ImGuiChildFlags_Borders,
                       ImGuiWindowFlags_AlwaysUseWindowPadding);
 
     ImGui::TextColored(kGold, "Quest log");
-    if (app.hasSnapshot && !app.snapshot.quests.empty()) {
-        for (const auto& q : app.snapshot.quests) {
+    const auto& quests = app.tracker.view().quests;
+    if (!quests.empty()) {
+        for (const auto& q : quests) {
             ImGui::Bullet();
             ImGui::SameLine(0, 4);
             ImGui::TextColored(q.complete ? kGreen : kText, "%s", q.title.c_str());
@@ -1029,6 +1124,12 @@ void drawContextDetails(App& app) {
             if (q.complete) {
                 ImGui::SameLine(0, 6);
                 ImGui::TextColored(kGreen, "complete");
+            }
+            const std::string progress = q.complete ? q.turnIn : questProgress(q);
+            if (!progress.empty()) {
+                ImGui::PushTextWrapPos(0.0f);
+                ImGui::TextColored(kMuted, "    %s", progress.c_str());
+                ImGui::PopTextWrapPos();
             }
         }
     } else {
@@ -1049,7 +1150,12 @@ void drawContextDetails(App& app) {
 
     ImGui::Spacing();
     ImGui::TextColored(kGold, "Recent combat");
-    if (app.tail && !app.tail->recent().empty()) {
+    const std::string summary = app.tracker.summary();
+    if (!summary.empty()) {
+        ImGui::PushTextWrapPos(0.0f);
+        ImGui::TextColored(kText, "%s", summary.c_str());
+        ImGui::PopTextWrapPos();
+    } else if (app.tail && !app.tail->recent().empty()) {
         const auto& ring = app.tail->recent();
         const std::size_t n = ring.size();
         for (std::size_t i = n > 6 ? n - 6 : 0; i < n; ++i) {
@@ -1060,7 +1166,7 @@ void drawContextDetails(App& app) {
             ImGui::TextColored(kMuted, "%s", line.c_str());
         }
     } else {
-        ImGui::TextDisabled(app.tail && app.tail->hasFile() ? "No events yet." : "Combat logging is off (/combatlog).");
+        ImGui::TextDisabled(app.tail && app.tail->hasFile() ? "No events yet." : "Combat logging is off (/hv log on).");
     }
     ImGui::EndChild();
     ImGui::PopStyleVar();
@@ -1520,6 +1626,7 @@ int runHud(const HudOptions& opts) {
         SDL_Quit();
         return 1;
     }
+    setAppIcon(app.window);
     SDL_SetWindowMinimumSize(app.window, 440, 120);
     SDL_SetWindowHitTest(app.window, hitTest, nullptr);
     app.expandedW = winW;
@@ -1712,6 +1819,8 @@ int runHud(const HudOptions& opts) {
                     std::cout << "watch-wow: WoW started; HUD stays hidden until " << hotkey.display << std::endl;
                 } else {
                     std::cout << "watch-wow: WoW exited; hiding HUD" << std::endl;
+                    refreshSources(app, false, elapsed);
+                    finishSession(app);
                     setVisible(false);
                 }
             }
@@ -1822,6 +1931,7 @@ int runHud(const HudOptions& opts) {
 
     hotkeys.stop();
     toggleServer.stop();
+    app.tracker.save();
     app.worker.reset();
     if (app.dockImGui) {
         SDL_GL_MakeCurrent(app.dockWindow, gl);

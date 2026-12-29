@@ -8,17 +8,31 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <map>
 #include <string>
 #include <vector>
 
 namespace hv {
+
+struct Objective {
+    std::string text;            // as the client shows it, e.g. "Defias Trapper slain: 5/15"
+    std::string type;            // monster, item, object, event
+    int have = 0;
+    int need = 0;
+    bool done = false;
+};
 
 struct Quest {
     std::string title;
     long long questID = 0;
     int level = 0;
     bool complete = false;
+    std::vector<Objective> objectives{};
+    std::string turnIn{};        // the client's own completion text
+    bool partial = false;        // a live frame carried only the first objective
 };
+
+struct XpRow { long long xp = 0, secs = 0; };
 
 struct Snapshot {
     bool valid = false;          // a HermesValeDB table was found
@@ -51,6 +65,8 @@ struct Snapshot {
     int bagUsed = 0;
     long long money = 0;         // copper
     int gearCount = 0;
+    long long xp = 0, xpMax = 0;
+    std::map<std::string, XpRow> xpLedger;   // cumulative per zone
 };
 
 struct SnapshotResult {

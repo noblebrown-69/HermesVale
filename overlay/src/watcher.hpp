@@ -20,6 +20,7 @@ enum class WatchKind {
     PlayerDeath,
     BossEncounter,
     DamageSpike,
+    Danger,
 };
 
 struct WatchAlert {

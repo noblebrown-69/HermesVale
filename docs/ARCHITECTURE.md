@@ -40,8 +40,7 @@ Three read-only sources, merged into one context snapshot for the bot:
 
 1. **Combat log tail.** When combat logging is on, the game appends to
    `Logs/WoWCombatLog-*.txt` (or `WoWCombatLog.txt`) continuously. The overlay
-   watches the newest file and tails new lines, keeping a short rolling window
-   of recent events (kills, deaths, damage taken, zone-relevant encounters).
+   watches the newest file and tails new lines into the combat tracker (section 2b).
 2. **Addon snapshot.** `WTF/Account/<account>/SavedVariables/HermesVale.lua`
    holds character, zone, quests, bags, and gear. The game writes it on
    `/reload` and logout, so the overlay treats it as the latest known state and
@@ -61,6 +60,22 @@ WoW Forever stopped writing `Logs/WoWChatLog.txt`, so questions no longer travel
 3. **Answer overlay.** The HUD sends the question with the context snapshot to the selected bot and draws the reply in a borderless, always-on-top, click-through box docked over the in-game panel's results area, and in the HUD itself.
 
 The addon snapshot also records the character's race and sex, which the HUD adds to the context and to the `[HermesVale in-game HUD ...]` header sent to local Hermes bots.
+
+## 2b. Combat intelligence (v0.4.0)
+
+```
+WoWCombatLog ──┐                                  ┌─> summary (<=600 chars) ──> HUD panel, question context
+SavedVariables ┼─> CombatTracker ─────────────────┼─> quest progress ─────────> HUD panel, question context
+live state (7) ┘   (overlay/src/combat_insight)   ├─> insights ───────────────> GameWatcher (30 s per kind)
+                                                  ├─> character-<name>.md ────> bot's knowledge search
+                                                  └─> debrief (<=2600 chars) ─> Hermes memory tool ─> MEMORY.md
+```
+
+- **Decoding.** `decodeCombatEvent` locates the advanced block by its GUID and float coordinates, so one path reads the classic layout and the WoW Forever v22 layout. The player is the unit flagged AFFILIATION_MINE. `SWING_DAMAGE_LANDED` contributes health only, so swings are not counted twice.
+- **Sessions.** Fights end after a 12 s gap in log time. On startup the tracker replays up to four hours if WoW is running. A session ends when WoW exits under `--watch-wow` or after `debrief_idle_minutes`.
+- **Quests.** Addon counts are authoritative; logged kills only fill the time since them. Objectives are matched on the exact mob name. Because SavedVariables flush only on reload or logout, the addon sends one page (type 7) of XP and changed counts before a question and after opening the panel. The combat log has no XP, so the addon keeps a cumulative per-zone ledger and the tracker journals its growth.
+- **Journal.** The Markdown is itself the stored state, one self-describing fact per line so line-based search works. A bookmark prevents double counting on replay. Writes go through a temporary file and a rename.
+- **Debrief.** For `hermes_local` bots only, at most once per session, with lookups skipped. The journal records how far it has debriefed, so a restart does not repeat it.
 
 ## 3. Companion Lua addon
 

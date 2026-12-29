@@ -18,6 +18,7 @@
 #include <thread>
 #include <vector>
 
+#include "combat_insight.hpp"
 #include "combat_log.hpp"
 #include "discord_client.hpp"
 #include "saved_vars.hpp"
@@ -66,6 +67,10 @@ struct AppConfig {
     bool dockEnabled = true;   // docked click-through answer box over the in-game panel
     int dockOffsetX = 0;       // pixel nudge for docked answer box
     int dockOffsetY = 0;
+    std::string journalDir;       // "" = automatic, "off" = no journal
+    bool deathTips = true;        // one local line on why you died, even with Watch off
+    bool debrief = true;          // automatic end-of-session debrief for a local Hermes bot
+    int debriefIdleMinutes = 20;
     DiscordConfig discord;
     std::vector<std::string> warnings;
 };
@@ -106,6 +111,10 @@ struct GameContext {
     bool logLive = false;
     std::string logZone;
     std::vector<CombatEvent> recentCombat;    // oldest first
+    bool tracked = false;                     // the fields below come from a CombatTracker
+    bool debrief = false;                     // learning turn: skip lookups
+    std::string combatSummary, journalRef;
+    std::vector<Insight> insights;
 };
 
 // Parses a slash command like "/wowhead Lost in Battle". Returns true if input
@@ -130,6 +139,11 @@ std::vector<QuestEntry> loadQuestData(const LookupConfig& lookupCfg);
 
 // Compact, structured context block attached to every question.
 std::string buildContextBlock(const GameContext& ctx);
+
+void attachTracker(CombatTracker& t, const AppConfig& cfg, const LookupConfig& lookup);
+void fillTracked(const CombatTracker& t, GameContext& ctx);
+// Prepares the once-per-session debrief. On false, text says why.
+bool prepareDebrief(CombatTracker& t, const BotProfile& bot, bool automatic, GameContext& ctx, std::string& text);
 
 // JSON request body for a profile.
 std::string buildRequestBody(const BotProfile& bot, const std::string& question,

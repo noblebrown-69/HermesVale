@@ -4,5 +4,7 @@ Name=HermesVale watcher
 Comment=Starts the HermesVale HUD hidden and waits for WoW. Ctrl+Shift+H shows or hides it.
 Exec=hermesvale --watch-wow
 Terminal=false
+Icon=hermesvale
+StartupWMClass=hermesvale
 X-GNOME-Autostart-enabled=true
 NoDisplay=true

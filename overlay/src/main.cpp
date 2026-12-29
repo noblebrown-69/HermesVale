@@ -30,6 +30,7 @@
 #include <algorithm>
 #include <cmath>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -38,6 +39,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <ctime>
 
 #include "bot_router.hpp"
 #include "discord_client.hpp"
@@ -78,6 +80,7 @@ void printUsage() {
               << "  --force                allow --install-addon to overwrite existing addon files\n"
               << "  --wowhead <query>      run a Wowhead Classic lookup from the CLI and exit\n"
               << "  --bot <id>             bot id/name to use with --ask\n"
+              << "  --context              print the context block a question would carry and exit\n"
               << "  --ask <question>       ask a configured bot from the CLI and exit\n"
               << "  --watch-wow            start hidden; stay resident and follow the WoW process\n"
               << "                         (show/hide with " << hv::kDefaultHotkey << " or --toggle)\n"
@@ -1469,6 +1472,146 @@ int selfTest(const std::string& wowRoot, const std::string& configPath, const fs
         }
     }
 
+    // Combat insight: decoding, summaries, quests, journal, debrief, tips.
+    {
+        using namespace hv;
+        const std::string me = "Player-1-0A,\"Aldric-Vale-Normal-US\",0x511,0x80000000";
+        const std::string none = "0000000000000000,nil,0x80000000,0x80000000";
+        auto mob = [](int id, const std::string& n) { return "Creature-0-1-0-1-589-" + std::to_string(id) + ",\"" + n + "\",0x10a48,0x80000000"; };
+        auto at = [](int s) { char b[48]; std::snprintf(b, sizeof b, "12/29/2026 20:%02d:%02d.250-7  ", s / 60, s % 60); return std::string(b); };
+        auto adv = [](const std::string& g, int hp, int max, int lvl) {
+            return g + ",0000000000000000," + std::to_string(hp) + "," + std::to_string(max) + ",552,80,1411,0,0,0,1,66,1000,0,-10138.94,1554.66,1436,4.8887," + std::to_string(lvl) + ",";
+        };
+        auto has = [](const std::string& h, const std::string& n) { return h.find(n) != std::string::npos; };
+        auto parse = [](const std::string& l) { CombatEvent e; parseCombatLogLine(l, e); return e; };
+        const std::string meG = "Player-1-0A";
+
+        const std::vector<std::string> classic = {  // classic-era layout, no advanced block
+            "5/12 21:14:05.114  ZONE_CHANGE,1,\"The Barrens\",0",
+            "5/12 21:14:10.502  SWING_DAMAGE,Player-1-01,\"Tharok-Whitemane\",0x511,0x0,Creature-0-4-1-2-3192-A,\"Razormane Hunter\",0xa48,0x0,142,-1,1,0,0,0,nil,nil,nil",
+            "5/12 21:14:12.377  SPELL_DAMAGE,Creature-0-4-1-2-3192-A,\"Razormane Hunter\",0xa48,0x0,Player-1-01,\"Tharok-Whitemane\",0x511,0x0,2589,\"Backstab\",0x1,95,-1,1,0,0,0,1,nil,nil",
+            "5/12 21:14:20.646  UNIT_DIED,0000000000000000,nil,0x80000000,0x80000000,Creature-0-4-1-2-3192-A,\"Razormane Hunter\",0xa48,0x0,0",
+            "5/12 21:14:21.000  UNIT_DIED,0000000000000000,nil,0x80000000,0x80000000,Creature-0-4-1-2-3192-B,\"Plainstrider\",0xa28,0x0,0",
+        };
+        CombatDetail d = decodeCombatEvent(parse(classic[2]));
+        check(d.damage && d.amount == 95 && d.crit && d.spell == "Backstab" && d.maxHp == 0 && d.dstFlags == 0x511, "combat decode: classic-era spell damage");
+        CombatTracker old;
+        check(old.summary().empty(), "combat summary: empty when idle");
+        for (const auto& l : classic) old.feed(parse(l));
+        check(old.summary() == "Last fight: Razormane Hunter, 10s, dealt 142, taken 95; biggest hits taken: Backstab 95 crit\nKills this session 1: Razormane Hunter x1\n",
+              "combat summary: classic-era fight, credits only mobs you hit");
+        GameWatcher legacy;
+        GameContext lc;
+        lc.hasSnapshot = lc.snapshot.valid = true; lc.snapshot.name = "Tharok";
+        legacy.update(lc, 0, 0);
+        lc.recentCombat = {parse(classic[1]), parse("5/12 21:15:00.000  UNIT_DIED,0000000000000000,nil,0x80000000,0x80000000,Player-1-01,\"Tharok-Whitemane\",0x511,0x0,0")};
+        check(legacy.update(lc, 2, 50).size() == 1, "watcher: matches Name-Realm in the combat log");
+
+        std::vector<std::string> log = {at(0) + "COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1,BUILD_VERSION,1.60.1,PROJECT_ID,18", at(0) + "ZONE_CHANGE,0,\"Westfall\",0"};
+        auto g = [](int id) { return "Creature-0-1-0-1-589-" + std::to_string(id); };
+        auto hit = [&](int s, int id, const std::string& n, int dmg) { log.push_back(at(s) + "SWING_DAMAGE," + me + "," + mob(id, n) + "," + adv(meG, 900, 1000, 19) + std::to_string(dmg) + ",300,-1,1,0,0,0,nil,nil,nil"); };
+        auto burn = [&](int s, int id, const std::string& n, int dmg, int hp) { log.push_back(at(s) + "SPELL_DAMAGE," + mob(id, n) + "," + me + ",20793,\"Fireball\",0x4," + adv(meG, hp, 1000, 19) + std::to_string(dmg) + ",300,-1,4,0,0,0,1,nil,nil,ST"); };
+        auto kill = [&](int s, int id, const std::string& n) { log.push_back(at(s) + "PARTY_KILL," + me + "," + mob(id, n) + ",0"); log.push_back(at(s) + "UNIT_DIED," + none + "," + mob(id, n) + ",0"); };
+        auto die = [&](int s) { log.push_back(at(s) + "UNIT_DIED," + none + "," + me + ",0"); };
+        log.push_back(at(5) + "SWING_DAMAGE,Player-1-0B,\"Bystander-X-US\",0x518,0x0," + mob(9, "Coyote") + "," + adv(g(9), 10, 200, 12) + "50,50,-1,1,0,0,0,nil,nil,nil");
+        hit(10, 1, "Defias Trapper", 300); burn(15, 1, "Defias Trapper", 100, 800); kill(20, 1, "Defias Trapper");
+        hit(100, 2, "Defias Pillager", 200); burn(110, 2, "Defias Pillager", 700, 150); kill(120, 2, "Defias Pillager");
+        hit(200, 3, "Defias Pillager", 50); burn(205, 3, "Defias Pillager", 400, 0); die(206);
+        hit(400, 4, "Defias Pillager", 60); burn(405, 4, "Defias Pillager", 500, 0); die(406);
+        hit(600, 5, "Defias Pillager", 70);
+        d = decodeCombatEvent(parse(log[4]));
+        check(d.amount == 100 && d.crit && d.hp == 800 && d.maxHp == 1000 && d.level == 19 && d.infoGuid == meG && d.spell == "Fireball", "combat decode: WoW Forever v22 advanced layout");
+        const long long t0 = decodeCombatEvent(parse(log[0])).epoch;
+        check(t0 == 1798599600, "combat decode: timestamp with UTC offset");
+
+        auto snap = [&](long long when, int have, int xp) {
+            return parseSavedVariables("HermesValeDB = {updated=" + std::to_string(when) + ", character={name=\"Aldric\",class=\"Warrior\",level=19,xp=4000,xpMax=10000},"
+                "zone={name=\"Westfall\"}, quests={{title=\"The People's Militia\",questID=12,objectives={{text=\"Defias Trapper slain: " + std::to_string(have) + "/15\",type=\"monster\",have=" + std::to_string(have) + ",need=15}}},"
+                "{title=\"Patience\",questID=77,turnIn=\"Return to Gryan Stoutmantle.\",objectives={{text=\"0/1 Defias Pillager slain\",type=\"monster\",have=0,need=1}}},"
+                "{title=\"Bandanas\",questID=153,objectives={{text=\"Defias Trapper: 0/5\",type=\"item\",have=0,need=5}}}},"
+                "xpLedger={Aldric={Westfall={xp=" + std::to_string(xp) + ",secs=" + std::to_string(xp) + "}}}}").snapshot;
+        };
+        const fs::path dir = makeTempDir("journal") / "knowledge" / "live";
+        CombatTracker t;
+        t.configure(dir, {});
+        t.setNotBefore(t0 - 60);
+        t.setSnapshot(snap(t0 - 3600, 5, 1000));
+        for (const auto& l : log) t.feed(parse(l));
+        t.applyLiveState("S|Aldric|19|4000|10000|Westfall\nX|2000|2000", t0 + 700);
+        const std::string sum = t.summary();
+        check(has(sum, "Deaths 2, latest killed by Defias Pillager: Fireball 500 crit") && has(sum, "Close calls 1") && has(sum, "15% HP left") &&
+              has(sum, "Defias Trapper x1") && has(sum, "XP: 3600/hr, next level in ~1h40m") && !has(sum, "Coyote") && sum.size() <= kCombatSummaryCap && sum == t.summary(),
+              "combat summary: deaths, close calls, kills, XP/hr, bounded and deterministic");
+        const auto& qs = t.view().quests;
+        check(qs.size() == 3 && questProgress(qs[0]) == "6/15 Defias Trapper" && qs[1].complete && qs[1].turnIn == "Return to Gryan Stoutmantle." && questProgress(qs[2]) == "0/5 Defias Trapper",
+              "quests: kills advance matching kill objectives only");
+        QuestEntry e; e.quest = "Patience"; e.npc = "Ranger"; e.role = "giver"; e.zone = "Westfall";
+        Quest bare{"Patience", 77, 1, true};
+        const bool noGuess = turnInHint(bare, {e}).empty();
+        e.role = "turn-in"; e.hasCoords = true; e.x = 56.3; e.y = 47.5;
+        check(noGuess && turnInHint(bare, {e}) == "Turn in to Ranger, Westfall 56.3, 47.5", "quests: turn-in hint only from real data");
+        GameContext c;
+        fillTracked(t, c);
+        c.insights = t.takeInsights();
+        const std::string block = buildContextBlock(c);
+        check(has(block, "The People's Militia: 6/15 Defias Trapper") && has(block, "Combat this session:") && !has(block, "Recent combat"), "context: carries progress and the summary");
+        GameWatcher w;
+        const auto tips = w.update(c, 0, 100);
+        check(c.insights.size() == 3 && tips.size() == 2 && tips[0].kind == WatchKind::PlayerDeath && has(tips[0].detail, "Fireball 400") && tips[1].kind == WatchKind::Danger && w.update(c, 0, 101).empty(),
+              "watcher: death reason and repeat-danger tips, rate-limited");
+
+        t.applyLiveState("S|Aldric|19|4000|10000|Westfall\nQ|12|0|9\nQ|500|0|2|New Hunt|monster|6|2/6 Goretusk slain|1", t0 + 800);
+        check(questProgress(t.view().quests[0]) == "9/15 Defias Trapper" && t.view().quests.size() == 4 && questProgress(t.view().quests[3]) == "2/6 Goretusk",
+              "quests: live addon counts replace logged deltas");
+
+        check(t.save() && t.journalRef() == "knowledge/live/character-aldric.md" && journalFileName("../x/y") == "character-xy.md", "journal: written under a safe name");
+        const std::string j1 = t.journalText();
+        check(has(j1, "Death, killed by | Defias Pillager | Westfall") && has(j1, "Leveling in Westfall | 3600 XP/hr") && has(j1, "| 2 deaths | 2 kills") && has(j1, "avg fight"),
+              "journal: deaths, XP by zone, sessions, fight averages");
+        CombatTracker again;
+        again.configure(dir, {});
+        again.setNotBefore(t0 - 60);
+        again.setSnapshot(snap(t0 + 900, 9, 2000));
+        for (const auto& l : log) again.feed(parse(l));
+        check(again.deathsBy("Defias Pillager") == 2 && again.journalText() == j1 && questProgress(again.view().quests[0]) == "9/15 Defias Trapper",
+              "journal: round-trips and never double counts a replay");
+
+        BotProfile bot; bot.kind = BotKind::HermesLocal;
+        std::string prompt; GameContext dc;
+        const bool sent = prepareDebrief(t, bot, true, dc, prompt);
+        const std::string first = prompt;
+        check(sent && dc.debrief && has(first, "memory tool") && has(first, "Killed by Defias Pillager in Westfall") && has(first, "XP/hr: Westfall 3600") &&
+              has(first, "Patience finished") && first.size() <= kDebriefCap, "debrief: facts plus instruction to use memory");
+        check(!prepareDebrief(t, bot, false, dc, prompt), "debrief: at most one per session");
+        CombatTracker later;
+        later.configure(dir, {});
+        later.setNotBefore(t0 - 60);
+        later.setSnapshot(snap(t0 + 900, 9, 2000));
+        for (const auto& l : log) later.feed(parse(l));
+        check(!later.worthDebrief(false), "debrief: not repeated after a restart");
+        BotProfile other; dc = {};
+        check(!prepareDebrief(again, other, false, dc, prompt), "debrief: local Hermes bots only");
+
+        log.clear();
+        for (int i = 0; i < 150; ++i) {
+            const std::string n = "Very Long Named Training Dummy " + std::to_string(i);
+            log.push_back(at(1000 + i * 15) + "SWING_DAMAGE," + me + "," + mob(100 + i, n) + ",10,0,1,0,0,0,nil,nil,nil");
+            kill(1001 + i * 15, 100 + i, n);
+        }
+        t.endSession();
+        for (const auto& l : log) t.feed(parse(l));
+        check(t.summary().size() <= kCombatSummaryCap && t.debriefPrompt().size() <= kDebriefCap && t.journalText().size() <= kJournalCap && t.journalText().size() > 7000,
+              "caps hold for summary, debrief and journal");
+        AppConfig cfg; std::string err;
+        parseAppConfig("journal_dir = off\ndeath_tips = false\ndebrief = false\ndebrief_idle_minutes = 30\n", cfg, err);
+        check(AppConfig{}.deathTips && !cfg.deathTips && !cfg.debrief && cfg.debriefIdleMinutes == 30 && resolveJournalDir(cfg.journalDir, "", "").empty() &&
+              resolveJournalDir("", "", (dir.parent_path().parent_path() / ".env").string()) == dir, "config: journal, tips and debrief keys");
+        PixelFrame pf; pf.type = PixelMsgType::LiveState; pf.seq = 9; pf.payload = "S|A|1|0|0|Z";
+        PixelFrame pd; PixelMessage pm; PixelAssembler pa;
+        check(decodePixelFrame(encodePixelFrame(pf), pd) && pa.feed(pd, pm) && pm.text == pf.payload, "pixel bridge: live state frame");
+        std::error_code ec; fs::remove_all(dir.parent_path().parent_path(), ec);
+    }
+
     std::cout << (checks - failures) << "/" << checks << " checks passed\n";
     std::cout << (failures ? "self-test FAILED" : "self-test PASSED") << "\n";
     return failures ? 1 : 0;
@@ -1484,7 +1627,7 @@ fs::path exeDirectory(const char* argv0) {
 
 int main(int argc, char** argv) {
     bool version = false, test = false, demo = false, doInstallAddon = false, forceInstall = false;
-    bool watchWow = false, doToggle = false;
+    bool watchWow = false, doToggle = false, showContext = false;
     std::string wowRoot, configPath, wowheadQuery, askBot, askQuestion;
     hv::HudOptions hud;
     hud.exeDir = exeDirectory(argv[0]);
@@ -1503,6 +1646,8 @@ int main(int argc, char** argv) {
             forceInstall = true;
         } else if (arg == "--watch-wow") {
             watchWow = true;
+        } else if (arg == "--context") {
+            showContext = true;
         } else if (arg == "--toggle") {
             doToggle = true;
         } else if (arg == "--help" || arg == "-h") {
@@ -1556,7 +1701,7 @@ int main(int argc, char** argv) {
         return r.ok ? 0 : 1;
     }
 
-    if (!askQuestion.empty()) {
+    if (!askQuestion.empty() || showContext) {
         hv::AppConfig cfg;
         std::string cfgErr;
         const fs::path cfgPath = hv::findConfigFile(configPath, hud.exeDir);
@@ -1591,6 +1736,24 @@ int main(int argc, char** argv) {
             if (sr.ok) ctx.snapshot = sr.snapshot;
         }
         hv::LookupConfig lcfg{cfg.autoWowhead, cfg.ahApiUrl, cfg.armoryUrl, cfg.warcraftlogsUrl, d.foreverDir, hud.exeDir};
+        {
+            hv::CombatTracker tracker;
+            hv::attachTracker(tracker, cfg, lcfg);
+            tracker.setNotBefore(static_cast<long long>(std::time(nullptr)) - 4 * 3600);
+            if (ctx.hasSnapshot) tracker.setSnapshot(ctx.snapshot);
+            if (!d.foreverDir.empty()) {
+                hv::CombatLogTail tail(d.foreverDir / "Logs");
+                tail.setSink([&](const hv::CombatEvent& e) { tracker.feed(e); });
+                while (tail.poll()) {}
+                ctx.logFound = tail.hasFile();
+                ctx.logZone = tail.zone();
+            }
+            std::string cmd, arg;
+            if (hv::parseSlashCommand(askQuestion, cmd, arg) && cmd == "debrief") {
+                if (!hv::prepareDebrief(tracker, *chosen, false, ctx, askQuestion)) { std::cerr << askQuestion << "\n"; return 1; }
+            } else hv::fillTracked(tracker, ctx);
+        }
+        if (showContext) { std::cout << hv::buildContextBlock(ctx); return 0; }
         const auto t0 = std::chrono::steady_clock::now();
         hv::BotWorker worker;
         const std::uint64_t reqId = worker.ask(*chosen, askQuestion, ctx, lcfg, cfg.discord);

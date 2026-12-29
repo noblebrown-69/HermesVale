@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(hermesvale VERSION 0.3.2 LANGUAGES CXX)
+project(hermesvale VERSION 0.4.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -65,6 +65,7 @@ add_executable(hermesvale
     src/hud.cpp
     src/saved_vars.cpp
     src/combat_log.cpp
+    src/combat_insight.cpp
     src/chat_bridge.cpp
     src/answers_writer.cpp
     src/bot_router.cpp
@@ -83,6 +84,7 @@ target_link_libraries(hermesvale PRIVATE hv_imgui OpenGL::GL)
 
 # ---- HTTP: libcurl on Linux, WinHTTP (system DLL) on Windows -----------------
 if(WIN32)
+    target_sources(hermesvale PRIVATE windows/hermesvale.rc)
     target_compile_definitions(hermesvale PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS SDL_MAIN_HANDLED)
     target_link_libraries(hermesvale PRIVATE winhttp ws2_32)
     # Static runtime keeps the portable .exe free of redistributable DLLs.

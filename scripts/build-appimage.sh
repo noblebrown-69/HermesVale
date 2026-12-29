@@ -38,18 +38,12 @@ Name=HermesVale
 Comment=Lightweight AI companion HUD for World of Warcraft: Forever
 Exec=hermesvale
 Icon=hermesvale
+StartupWMClass=hermesvale
 Categories=Game;Utility;
 Terminal=false
 EOF
 
-cat > "${APPDIR}/hermesvale.svg" <<'EOF'
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
-  <rect width="128" height="128" rx="24" fill="#120f0d"/>
-  <circle cx="64" cy="64" r="44" fill="#e07a3c" fill-opacity="0.18"/>
-  <polyline points="20,92 46,48 61,68 82,30 108,92" fill="none" stroke="#d8a657" stroke-width="7" stroke-linejoin="round" stroke-linecap="round"/>
-  <line x1="16" y1="96" x2="112" y2="96" stroke="#e07a3c" stroke-width="6" stroke-linecap="round"/>
-</svg>
-EOF
+cp "${REPO_ROOT}/assets/icon-256.png" "${APPDIR}/hermesvale.png"
 
 APPIMAGETOOL="$(command -v appimagetool || true)"
 if [[ -z "${APPIMAGETOOL}" ]]; then

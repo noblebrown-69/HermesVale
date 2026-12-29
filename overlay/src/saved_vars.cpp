@@ -249,6 +249,8 @@ SnapshotResult parseSavedVariables(const std::string& text) {
         s.raceFile = str(c->get("raceFile"));
         s.sex = str(c->get("sex"));
         s.level = static_cast<int>(num(c->get("level")));
+        s.xp = num(c->get("xp"));
+        s.xpMax = num(c->get("xpMax"));
     }
     if (const Value* z = root.get("zone")) {
         s.zone = str(z->get("name"));
@@ -271,6 +273,15 @@ SnapshotResult parseSavedVariables(const std::string& text) {
             quest.questID = num(item.get("questID"));
             quest.level = static_cast<int>(num(item.get("level")));
             if (const Value* done = item.get("complete")) quest.complete = done->asBool();
+            quest.turnIn = str(item.get("turnIn"));
+            if (const Value* os = item.get("objectives"); os && os->type == Value::Type::Table) {
+                for (const auto& [ok, o] : os->table) {
+                    if (o.type != Value::Type::Table || quest.objectives.size() >= 8) continue;
+                    Objective ob{str(o.get("text")), str(o.get("type")), static_cast<int>(num(o.get("have"))), static_cast<int>(num(o.get("need")))};
+                    if (const Value* fin = o.get("done")) ob.done = fin->asBool();
+                    if (!ob.text.empty()) quest.objectives.push_back(std::move(ob));
+                }
+            }
             if (!quest.title.empty() || quest.questID != 0) s.quests.push_back(std::move(quest));
         }
     }
@@ -283,6 +294,10 @@ SnapshotResult parseSavedVariables(const std::string& text) {
     if (const Value* g = root.get("gear"); g && g->type == Value::Type::Table) {
         s.gearCount = static_cast<int>(g->table.size());
     }
+    if (const Value* all = root.get("xpLedger"); all && !s.name.empty())
+        if (const Value* book = all->get(s.name); book && book->type == Value::Type::Table)
+            for (const auto& [zone, row] : book->table) s.xpLedger[zone] = {num(row.get("xp")), num(row.get("secs"))};
+
     r.ok = true;
     return r;
 }

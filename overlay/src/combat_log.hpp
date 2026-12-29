@@ -9,6 +9,7 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -22,6 +23,20 @@ struct CombatEvent {
     std::string raw;      // the original line (bounded)
 };
 
+// Decoded damage, health and identity of one line, with or without the
+// advanced-logging block (classic and WoW Forever v22 layouts).
+struct CombatDetail {
+    long long epoch = 0;         // UTC seconds, 0 if unparsable
+    std::string srcGuid, dstGuid, ownerGuid, infoGuid, spell;
+    unsigned srcFlags = 0, dstFlags = 0;
+    bool damage = false;
+    long long amount = 0;
+    bool crit = false;
+    long long hp = 0, maxHp = 0; // health of infoGuid when logged
+    int level = 0;
+};
+CombatDetail decodeCombatEvent(const CombatEvent& e);
+
 // Splits one combat-log line into its fields. Returns false for blank lines.
 bool parseCombatLogLine(const std::string& line, CombatEvent& out);
 
@@ -34,6 +49,9 @@ public:
 
     // Picks up new files and reads newly appended lines. Returns lines added.
     std::size_t poll();
+
+    // Receives every event read, including those the ring buffer drops.
+    void setSink(std::function<void(const CombatEvent&)> sink) { sink_ = std::move(sink); }
 
     const std::deque<CombatEvent>& recent() const { return ring_; }
     const std::filesystem::path& currentFile() const { return file_; }
@@ -52,6 +70,7 @@ private:
     std::ifstream in_;
     std::uintmax_t offset_ = 0;
     std::string partial_;
+    std::function<void(const CombatEvent&)> sink_;
     std::deque<CombatEvent> ring_;
     std::size_t capacity_;
     std::string zone_;

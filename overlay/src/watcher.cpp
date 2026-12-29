@@ -19,18 +19,6 @@ std::string questKey(const Quest& q) {
     return lower(q.title);
 }
 
-int extractDamageAmount(const CombatEvent& e) {
-    const auto sp = e.raw.find("  ");
-    if (sp == std::string::npos) return 0;
-    const auto fields = splitCombatFields(e.raw.substr(sp + 2));
-    std::size_t idx = 0;
-    if (e.event == "SWING_DAMAGE") idx = 9;
-    else if (e.event == "SPELL_DAMAGE" || e.event == "RANGE_DAMAGE" || e.event == "SPELL_PERIODIC_DAMAGE") idx = 12;
-    else return 0;
-    if (fields.size() <= idx) return 0;
-    return std::atoi(fields[idx].c_str());
-}
-
 }  // namespace
 
 const char* watchKindLabel(WatchKind kind) {
@@ -41,6 +29,7 @@ const char* watchKindLabel(WatchKind kind) {
         case WatchKind::LevelUp: return "Level Up";
         case WatchKind::PlayerDeath: return "Death";
         case WatchKind::BossEncounter: return "Boss";
+        case WatchKind::Danger: return "Danger";
         case WatchKind::DamageSpike: return "Spike";
     }
     return "Watch";
@@ -142,7 +131,7 @@ std::vector<WatchAlert> GameWatcher::update(const GameContext& ctx, std::uint64_
                         alerts.push_back(makeAlert(
                             WatchKind::QuestCompleted,
                             "Quest complete: " + q.title,
-                            "Ready to turn in.",
+                            (ctx.tracked && !q.turnIn.empty() ? q.turnIn : std::string("Ready to turn in.")),
                             "I just completed \"" + q.title +
                                 "\". Where do I turn it in and is there a follow-up quest?",
                             "now"));
@@ -153,6 +142,10 @@ std::vector<WatchAlert> GameWatcher::update(const GameContext& ctx, std::uint64_
         }
     }
 
+    for (const auto& i : ctx.insights) {
+        const WatchKind kind = i.death ? WatchKind::PlayerDeath : WatchKind::Danger;
+        if (canEmit(kind, nowSeconds)) alerts.push_back(makeAlert(kind, i.title, i.detail, i.ask, "now"));
+    }
     if (!initializedLog_) {
         initializedLog_ = true;
         lastTotalLogLines_ = totalLogLines;
@@ -166,14 +159,17 @@ std::vector<WatchAlert> GameWatcher::update(const GameContext& ctx, std::uint64_
         const std::size_t start = n - count;
         const std::string pLower = lower(playerName_);
 
-        int burstDamage = 0;
+        int burstDamage = 0, burstShown = 0;
         std::string burstSource;
         std::string burstTime;
 
         for (std::size_t i = start; i < n; ++i) {
             const auto& e = ctx.recentCombat[i];
 
-            if (e.event == "UNIT_DIED" && !pLower.empty() && lower(e.dest) == pLower) {
+            const std::string dest = lower(e.dest);
+            const bool onMe = !pLower.empty() && (dest == pLower || dest.rfind(pLower + "-", 0) == 0);  // logs append -Realm
+            if (e.event == "UNIT_DIED" && onMe) {
+                if (ctx.tracked) continue;
                 if (canEmit(WatchKind::PlayerDeath, nowSeconds)) {
                     const std::string where = !ctx.logZone.empty() ? ctx.logZone : lastZone_;
                     alerts.push_back(makeAlert(
@@ -196,22 +192,26 @@ std::vector<WatchAlert> GameWatcher::update(const GameContext& ctx, std::uint64_
                                 : ("Boss encounter \"" + boss + "\" just ended. Quick recap from the combat log?"),
                         e.time));
                 }
-            } else if (!pLower.empty() && lower(e.dest) == pLower) {
-                const int dmg = extractDamageAmount(e);
+            } else if (onMe) {
+                const CombatDetail d = decodeCombatEvent(e);
+                int dmg = static_cast<int>(std::min(d.amount, 100000000LL));
+                const int shown = dmg;
+                // Scale spikes to health when the log reports it.
+                if (d.maxHp > 0 && d.infoGuid == d.dstGuid) dmg = static_cast<int>(dmg * 4LL * spikeThreshold_ / d.maxHp);
                 if (dmg > 0) {
-                    burstDamage += dmg;
+                    burstDamage += dmg; burstShown += shown;
                     if (!e.source.empty()) burstSource = e.source;
                     burstTime = e.time;
                     if (dmg >= spikeThreshold_ && canEmit(WatchKind::DamageSpike, nowSeconds)) {
                         alerts.push_back(makeAlert(
                             WatchKind::DamageSpike,
-                            "Damage spike: " + std::to_string(dmg),
+                            "Damage spike: " + std::to_string(shown),
                             burstSource.empty() ? "Heavy incoming hit" : ("From " + burstSource),
-                            "I just took a " + std::to_string(dmg) + " damage hit" +
+                            "I just took a " + std::to_string(shown) + " damage hit" +
                                 (burstSource.empty() ? std::string() : (" from " + burstSource)) +
                                 ". What ability is that and how do I mitigate it?",
                             e.time));
-                        burstDamage = 0;
+                        burstDamage = burstShown = 0;
                     }
                 }
             }
@@ -220,9 +220,9 @@ std::vector<WatchAlert> GameWatcher::update(const GameContext& ctx, std::uint64_
         if (burstDamage >= static_cast<int>(spikeThreshold_ * 1.5) && canEmit(WatchKind::DamageSpike, nowSeconds)) {
             alerts.push_back(makeAlert(
                 WatchKind::DamageSpike,
-                "Damage burst: " + std::to_string(burstDamage),
+                "Damage burst: " + std::to_string(burstShown),
                 burstSource.empty() ? "Rapid incoming damage" : ("From " + burstSource),
-                "I just took " + std::to_string(burstDamage) + " rapid damage" +
+                "I just took " + std::to_string(burstShown) + " rapid damage" +
                     (burstSource.empty() ? std::string() : (" from " + burstSource)) +
                     ". How should I handle this pull?",
                 burstTime));

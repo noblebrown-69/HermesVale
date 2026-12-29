@@ -10,7 +10,7 @@
 // Frame bytes:
 //   B6 47 | ver=1 | type | seq | bot | page | pages | len | payload[len] | crcHi crcLo
 // crc16-CCITT (poly 0x1021, init 0xFFFF) over every byte before the crc.
-// Types: 1 question, 2 panel open, 3 panel close, 4 dock on, 5 dock off, 6 nudge.
+// Types: 1 question, 2 panel open, 3 panel close, 4 dock on, 5 dock off, 6 nudge, 7 live state.
 // Question payload: u16 x, y, w, h (0..10000, 0xFFFF = no rect), then UTF-8 text.
 // Panel open / dock on payload: u16 x, y, w, h. Nudge payload: i16 dx, i16 dy.
 #pragma once
@@ -30,6 +30,7 @@ enum class PixelMsgType : std::uint8_t {
     DockOn = 4,
     DockOff = 5,
     Nudge = 6,
+    LiveState = 7,
 };
 
 struct PixelFrame {

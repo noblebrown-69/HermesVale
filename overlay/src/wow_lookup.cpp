@@ -763,6 +763,7 @@ std::string formatQuestSummary(const GameContext& ctx) {
         o << "- " << q.title;
         if (q.level > 0) o << " [L" << q.level << "]";
         if (q.complete) o << " (complete)";
+        else if (!q.objectives.empty()) o << ": " << questProgress(q);
         if (q.questID > 0) o << "  https://www.wowhead.com/classic/quest=" << q.questID;
         o << "\n";
     }
@@ -778,6 +779,7 @@ std::string formatCombatSummary(const GameContext& ctx) {
     }
     o << "Combat log: " << (ctx.logLive ? "LIVE" : "idle");
     if (!ctx.logZone.empty()) o << "  |  Zone: " << ctx.logZone;
+    if (ctx.tracked) return o.str() + "\n" + (ctx.combatSummary.empty() ? std::string("No fights recorded this session.") : ctx.combatSummary.substr(0, ctx.combatSummary.size() - 1));
     if (ctx.recentCombat.empty()) {
         o << "\nNo recent combat events.";
         return o.str();

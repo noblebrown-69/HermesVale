@@ -2,14 +2,14 @@
 
 A lean, read-only **World of Warcraft: Forever** companion addon and desktop HUD wired directly to your local **Hermes Agent** (with Discord as an optional fallback). Sister project to [BlackGrok Mountain](https://github.com/noblebrown-69/BlackGrok-Mountain) — designed to sit cleanly alongside it in the same WoW client with zero collisions.
 
-> **Status: v0.3.2.** The addon snapshot now records the character's race and sex, and the HUD adds the race to the context block (`Race: Tauren (male)`) and to the header (`(Warrior, Horde, Tauren)`), so the bot can address Horde characters by race. v0.3.1: Every question sent to a local Hermes bot now starts with a `[HermesVale in-game HUD ...]` header, so the bot knows it is answering the in-game overlay; set `player_name` (or a verbatim `header`) in `config.ini` to personalize it. v0.3.0: Questions leave the game through a pixel strip the HUD reads from the WoW window, because WoW Forever stopped writing the chat log. The chat-channel send path, the **Get answer** button, and `ReloadUI()` are gone. The opacity slider fades only backgrounds; a separate **Text** slider (60-100%, default 100, `text_brightness` in `config.ini`) sets text brightness, and text keeps a light dark shadow. Answers still appear in the docked click-through box over the in-game panel.
+> **Status: v0.4.0.** Automatic combat logging now feeds a session summary, live quest progress, a per-character journal, and a once-per-session debrief that lets your Hermes bot remember what happened (see [Combat Intelligence](#combat-intelligence-v040)). The HUD also has the same app icon as BlackGrok Mountain. v0.3.2: The addon snapshot now records the character's race and sex, and the HUD adds the race to the context block (`Race: Tauren (male)`) and to the header (`(Warrior, Horde, Tauren)`), so the bot can address Horde characters by race. v0.3.1: Every question sent to a local Hermes bot now starts with a `[HermesVale in-game HUD ...]` header, so the bot knows it is answering the in-game overlay; set `player_name` (or a verbatim `header`) in `config.ini` to personalize it. v0.3.0: Questions leave the game through a pixel strip the HUD reads from the WoW window, because WoW Forever stopped writing the chat log. The chat-channel send path, the **Get answer** button, and `ReloadUI()` are gone. The opacity slider fades only backgrounds; a separate **Text** slider (60-100%, default 100, `text_brightness` in `config.ini`) sets text brightness, and text keeps a light dark shadow. Answers still appear in the docked click-through box over the in-game panel.
 
 ## Why HermesVale?
 
 - **Direct localhost wiring (`kind = hermes_local`)**: Talks straight to your local Hermes Agent Gateway API (`http://127.0.0.1:8642/p/<profile>/v1/chat/completions`) with your agent's full `SOUL.md`, memory, skills, tools, and session continuity (`X-Hermes-Session-Id`) — no Discord round-trip or external API fees. Also supports `hermes chat -Q --oneshot` CLI mode if you don't run the gateway API.
 - **Discord fallback (`kind = discord`)**: Posts tagged `[HV#<6hex>]` questions with your character, zone, quest log, and QuestData/Wowhead references to a configured Discord channel and watches for your Hermes bot's reply.
 - **Clean coexistence with BlackGrok Mountain**: Distinct addon folder (`HermesVale`), SavedVariables (`HermesValeDB`), slash commands (`/hv`, `/hermesvale`), pixel-strip bot index, Discord tag (`[HV#<6hex>]`), minimap ring position, default hotkey (`Ctrl+Shift+H`), and config directory (`~/.config/hermesvale` / `%APPDATA%\HermesVale`).
-- **Strictly read-only**: Never automates gameplay, sends inputs, or reads WoW memory. The addon only writes its own SavedVariables and paints a pixel strip on screen; the HUD only reads that strip and the SavedVariables. No input is sent to the game.
+- **Strictly read-only**: Never automates gameplay, sends inputs, or reads WoW memory. The addon only turns on the game's combat log (optional), writes its own SavedVariables and paints a pixel strip on screen; the HUD only reads that strip and the SavedVariables. No input is sent to the game.
 
 ## Quick Start
 
@@ -83,6 +83,24 @@ You can ask your Hermes bot from the in-game `/hv` panel without leaving WoW. No
 
 Drag the grip in the panel's bottom-right corner to resize it between 320x250 and 800x760. Its size and position are saved per account, and the result rows reflow to fit.
 
+## Combat Intelligence (v0.4.0)
+
+HermesVale learns from your sessions in two ways: a factual journal, and lessons your Hermes bot saves to its own memory.
+
+- **Automatic combat logging.** On login the addon turns on combat logging (and advanced combat logging, which adds health and level). `/hv log` toggles it and the choice is saved. If the client refuses, the addon asks you to type `/combatlog`.
+- **Session summary.** Every question carries at most 600 characters: last fight, biggest hits taken, deaths, close calls (under 25% health), kills, and XP per hour. The same summary is in the HUD's details panel.
+- **Quest progress.** Objectives appear in the HUD and in the bot's context, such as `6/15 Defias Trapper`. Kill objectives advance from the combat log, and the addon refreshes all counts and XP when you open the panel or ask. A turn-in hint is shown only when the game or the bundled quest data provides one.
+- **Journal.** One Markdown file per character, at most 8 KB: deaths and close calls, XP per hour by zone, deaths per session, and average fights per mob. It is written every five minutes and when a session ends. By default it goes to `~/.hermes/profiles/<profile>/knowledge/live/` when that profile has a `knowledge/` folder, otherwise to `~/.local/share/hermesvale/journal/` (Linux) or `%LOCALAPPDATA%\HermesVale\journal\` (Windows). Other players' names are not recorded.
+- **Debrief.** Once per session, when WoW exits (with `--watch-wow`), after 20 minutes without combat, or on `/hv debrief`, HermesVale sends your local Hermes bot the session's facts and asks it to save one or two lessons with its memory tool. Automatic debriefs need at least five fights or one death. Hermes loads memory into its prompt when a session starts, so a continuing session sees a new lesson through the debrief exchange in its history until the prompt is rebuilt. Your bot's SOUL must allow the memory tool for a `[HermesVale session debrief]`.
+- **Tips.** With Watch off, only a short note on what killed you appears. Watch mode adds a warning when you pull a mob that has killed you at least twice, plus the existing alerts.
+
+```ini
+# journal_dir = ~/wow-journal   # or "off"
+death_tips = true
+debrief = true                  # false keeps only /hv debrief
+debrief_idle_minutes = 20       # 2-240
+```
+
 ## In-Game Commands
 
 | Command | Action |
@@ -95,11 +113,15 @@ Drag the grip in the panel's bottom-right corner to resize it between 320x250 an
 | `/hv ask <question>` | Send a question to the selected bot from inside the game |
 | `/hv dock on\|off` | Turn the docked click-through answer box on or off |
 | `/hv dock nudge <x> <y>` | Nudge the docked answer box by pixels |
+| `/hv log [on\|off]` | Toggle automatic combat logging |
+| `/hv debrief` | Have your Hermes bot review this session and remember its lessons |
 | `/hv status` | Print current character snapshot status |
 
 ## CLI Flags
 
 - `--ask "<question>" [--bot <id>]`: Ask one question from the terminal and print the reply.
+- `--ask /debrief`: Run the session debrief from the terminal.
+- `--context`: Print the context block a question would carry.
 - `--watch-wow`: Run quietly until WoW starts, then show the HUD.
 - `--toggle`: Toggle a running HUD instance (useful for desktop shortcuts).
 - `--install-addon [--force]`: Install `addon/HermesVale` into your WoW Forever `Interface/AddOns` folder and sync `BotList.lua` from `config.ini`.

@@ -5,7 +5,7 @@
 -- No protected calls, no targeting, no network, and no link to the overlay
 -- beyond the SavedVariables file the overlay already reads.
 
-local VERSION = "0.3.0"
+local VERSION = "0.4.0"
 local PREFIX = "|cff57c7a6HermesVale|r: "
 
 -- Must match the overlay's default show/hide hotkey (hud_hotkey in config.ini).
@@ -46,6 +46,15 @@ local function safe(fn, ...)
     return a, b, c, d
 end
 
+-- Returns v only when it is plain, readable data (WoW Forever can hand out secret values).
+local function plain(v, kind)
+    if type(issecretvalue) == "function" then
+        local ok, secret = pcall(issecretvalue, v)
+        if not ok or secret then return nil end
+    end
+    if type(v) == kind then return v end
+end
+
 local function trim(s)
     s = tostring(s or "")
     if type(strtrim) == "function" then
@@ -84,6 +93,8 @@ local function snapshotCharacter()
         race = raceName,
         raceFile = raceFile,
         sex = sex,
+        xp = plain(safe(UnitXP, "player"), "number"),
+        xpMax = plain(safe(UnitXPMax, "player"), "number"),
     }
 end
 
@@ -116,8 +127,26 @@ local function snapshotZone()
     }
 end
 
+local function questObjectives(id)
+    if not (id and C_QuestLog.GetQuestObjectives) then return nil end
+    local rows, out = plain(safe(C_QuestLog.GetQuestObjectives, id), "table"), {}
+    for i = 1, math.min(rows and #rows or 0, 8) do
+        local o = rows[i]
+        local text = type(o) == "table" and plain(o.text, "string")
+        if text and text ~= "" then
+            out[#out + 1] = { text = text, type = plain(o.type, "string"),
+                have = plain(o.numFulfilled, "number"), need = plain(o.numRequired, "number"), done = o.finished == true }
+        end
+    end
+    return #out > 0 and out or nil
+end
+
 local function snapshotQuests()
     local quests = {}
+    local before = {}
+    for _, q in ipairs(type(db().quests) == "table" and db().quests or {}) do
+        if type(q) == "table" and q.questID then before[q.questID] = q end
+    end
     if not (C_QuestLog and C_QuestLog.GetNumQuestLogEntries and C_QuestLog.GetInfo) then
         return quests
     end
@@ -129,11 +158,15 @@ local function snapshotQuests()
             if info.questID and C_QuestLog.IsComplete then
                 complete = safe(C_QuestLog.IsComplete, info.questID) and true or false
             end
+            local turnIn = plain(safe(GetQuestLogCompletionText, i), "string")
             quests[#quests + 1] = {
                 title = info.title,
                 questID = info.questID,
                 level = info.level,
                 complete = complete,
+                -- The client can answer with no rows while logging out.
+                objectives = questObjectives(info.questID) or (before[info.questID] and before[info.questID].objectives),
+                turnIn = (turnIn and turnIn ~= "" and #turnIn <= 120) and turnIn or nil,
             }
         end
     end
@@ -187,14 +220,50 @@ local function snapshotGear()
     return gear
 end
 
+-- Cumulative XP and active seconds per zone for this character. The HUD
+-- journals only the growth since it last looked.
+local xpLast, xpZone, xpClock
+function HV.TrackXP()
+    local xp, max, level = plain(safe(UnitXP, "player"), "number"), plain(safe(UnitXPMax, "player"), "number"), safe(UnitLevel, "player")
+    local now, name = safe(time), safe(UnitName, "player")
+    if not (xp and max and max > 0 and level and now and name) then return nil end
+    local d = db()
+    if type(d.xpLedger) ~= "table" then d.xpLedger = {} end
+    if type(d.xpLedger[name]) ~= "table" then d.xpLedger[name] = {} end
+    local book = d.xpLedger[name]
+    local gain = 0
+    if xpLast then
+        if xp >= xpLast.xp and level == xpLast.level then gain = xp - xpLast.xp
+        elseif level > xpLast.level or xp < xpLast.xp then gain = xpLast.max - xpLast.xp + xp end
+        if gain < 0 then gain = 0 end
+    end
+    if xpZone and (gain > 0 or now - xpClock >= 30) then
+        local row = book[xpZone]
+        if type(row) ~= "table" then row = { xp = 0, secs = 0 } book[xpZone] = row end
+        row.xp = (row.xp or 0) + gain
+        row.secs = (row.secs or 0) + math.max(0, math.min(now - xpClock, 300))  -- longer gaps are AFK
+        xpClock = now
+    end
+    xpClock = xpClock or now
+    xpLast = { xp = xp, max = max, level = level }
+    local zone = plain(safe(GetZoneText), "string")
+    if zone and zone ~= "" then xpZone = zone end
+    return book, xpZone
+end
+
 local function snapshot(reason)
     local d = db()
+    HV.TrackXP()
     d.version = VERSION
     d.reason = reason
     d.updated = safe(time) or 0
     d.character = snapshotCharacter()
     d.zone = snapshotZone()
     d.quests = snapshotQuests()
+    if not HV.loaded and #d.quests > 0 then
+        HV.loaded, HV.atLoad = true, {}
+        for _, q in ipairs(d.quests) do if q.questID then HV.atLoad[q.questID] = true end end
+    end
     d.bags = snapshotBags()
     d.gear = snapshotGear()
     return d
@@ -721,13 +790,63 @@ end
 -- Sends a tagged question over the private per-character channel and flushes
 -- Logs/WoWChatLog.txt so the HUD picks it up. Returns (statusMsg, sentBool).
 -- Paints a tagged question into the pixel strip. Returns (statusMsg, sentBool).
+-- One page of live XP and quest counts, sent just ahead of a question, since
+-- SavedVariables only reach the HUD on /reload. Kind 7; see combat_insight.cpp.
+local lastLive
+local function field(v) return (tostring(v or ""):gsub("[|\n]", " ")) end
+function HV.LiveStatePayload()
+    local book, zone = HV.TrackXP()
+    local lines, size = {}, 0
+    local function add(line)
+        if size + #line + 1 > PB_PAGE_BYTES then return false end
+        lines[#lines + 1], size = line, size + #line + 1
+        return true
+    end
+    add(table.concat({ "S", plain(safe(UnitName, "player"), "string") or "", safe(UnitLevel, "player") or 0,
+        xpLast and xpLast.xp or 0, xpLast and xpLast.max or 0, field(zone or safe(GetZoneText)) }, "|"))
+    local row = book and book[zone]
+    if row then add(table.concat({ "X", row.xp, row.secs }, "|")) end
+    local useful, changed = row ~= nil, false
+    local head = table.concat(lines, "\n")
+    local known = {}
+    local quests = snapshotQuests()
+    HV.liveSeen = HV.liveSeen or {}
+    HV.atLoad = HV.atLoad or {}
+    for _, q in ipairs(quests) do
+        if q.questID and q.objectives then
+            local counts = {}
+            for i, o in ipairs(q.objectives) do counts[i] = o.have or 0 end
+            local line = table.concat({ "Q", q.questID, q.complete and 1 or 0, table.concat(counts, ",") }, "|")
+            local o = q.objectives[1]
+            if not HV.atLoad[q.questID] and o.need then  -- accepted after the last /reload
+                line = table.concat({ line, field(q.title), field(o.type), o.need, field(o.text), #q.objectives }, "|")
+            end
+            known[#known + 1] = { line = line, id = q.questID, fresh = HV.liveSeen[q.questID] ~= line }
+        end
+    end
+    table.sort(known, function(a, b) return a.id < b.id end)
+    for _, k in ipairs(known) do
+        if k.fresh and add(k.line) then HV.liveSeen[k.id], useful, changed = k.line, true, true end
+    end
+    if not useful or (head == lastLive and not changed) then return nil end
+    lastLive = head
+    return table.concat(lines, "\n")
+end
+
+function HV.SendLiveState()
+    local ok, body = pcall(HV.LiveStatePayload)
+    if not ok or not body then return false end
+    return HV.PixelSend(7, 0, body)
+end
+
 function HV.SendQuestion(text)
     local q = trim(text)
     if q == "" then return nil, false end
     local bot = HV.CurrentBot()
     local tag = HV.NextTag()
+    HV.SendLiveState()
     HV.PixelSend(1, HV.BotIndex(), HV.PixelRectBytes() .. q)
-    local pend = HV.PendingQuestions()
+    local pend = q == "/debrief" and {} or HV.PendingQuestions()
     pend[#pend + 1] = {
         tag = tag,
         bot = bot.id,
@@ -1006,9 +1125,39 @@ local function pbI16(v)
     return string.char(math.floor(v / 256) % 256, v % 256)
 end
 
+-- ---------------------------------------------------------------- auto combat log
+-- LoggingCombat is rate limited (5 calls / 10 s, shared) and its read lags on
+-- WoW Forever, which may also ignore a start right after a loading screen.
+function HV.AutoLogEnabled() return db().autoLog ~= false end
+
+function HV.StartCombatLog()
+    if not HV.AutoLogEnabled() or type(LoggingCombat) ~= "function" then return false end
+    local cvar = C_CVar and C_CVar.GetCVar or GetCVar
+    local setCvar = C_CVar and C_CVar.SetCVar or SetCVar
+    if tostring(safe(cvar, "advancedCombatLogging")) == "0" then safe(setCvar, "advancedCombatLogging", "1") end
+    if safe(LoggingCombat) == true then return true end
+    if not pcall(LoggingCombat, true) then
+        print(PREFIX .. "could not start combat logging; type /combatlog.")
+        return false
+    end
+    print(PREFIX .. "combat logging on for the HUD (/hv log turns auto logging off).")
+    if C_Timer and C_Timer.After then
+        for _, delay in ipairs({ 12, 30 }) do
+            C_Timer.After(delay, function()
+                if HV.AutoLogEnabled() and safe(LoggingCombat) == false then safe(LoggingCombat, true) end
+            end)
+        end
+    end
+    return true
+end
+
 function HV.SendPanelState(open)
     if not HV.DockEnabled() and open then return false end
-    if open then return HV.SendControl(2, HV.PixelRectBytes()) end
+    if open then
+        local sent = HV.SendControl(2, HV.PixelRectBytes())
+        HV.SendLiveState()
+        return sent
+    end
     return HV.SendControl(3, "")
 end
 
@@ -1464,6 +1613,8 @@ local function printHelp()
     print("  /hv dock on|off   toggle the docked click-through answer box")
     print("  /hv dock nudge <x> <y> nudge the docked answer box in pixels")
     print("  /hv ask <question> show how to ask the selected bot (press " .. HUD_HOTKEY .. " and type on the HUD)")
+    print("  /hv log [on|off]  toggle automatic combat logging for the HUD")
+    print("  /hv debrief       have the bot review this session and remember its lessons")
     print("  /hv status        show the latest snapshot status")
     print("  /hv snapshot      record a fresh snapshot now")
     print("  /hv help          show this help")
@@ -1517,6 +1668,21 @@ local function handleCommand(msg)
     elseif cmd == "ask" then
         local msg = HV.SendQuestion(rest)
         if msg then print(PREFIX .. msg) end
+    elseif cmd == "log" then
+        local sub = string.lower(trim(rest))
+        local on = (sub == "on") or (sub ~= "off" and not HV.AutoLogEnabled())
+        local was = HV.AutoLogEnabled()
+        db().autoLog = on
+        if on then
+            if was or safe(LoggingCombat) == true then print(PREFIX .. "auto combat logging is on.") end
+            HV.StartCombatLog()
+        else
+            safe(LoggingCombat, false)
+            print(PREFIX .. "auto combat logging off, and combat logging stopped.")
+        end
+    elseif cmd == "debrief" then
+        HV.SendQuestion("/debrief")
+        print(PREFIX .. "asked " .. HV.CurrentBot().name .. " for a session debrief.")
     elseif cmd == "status" then
         printStatus()
     elseif cmd == "snapshot" then
@@ -1561,9 +1727,12 @@ frame:RegisterEvent("PLAYER_ENTERING_WORLD")
 frame:RegisterEvent("ZONE_CHANGED_NEW_AREA")
 frame:RegisterEvent("QUEST_LOG_UPDATE")
 frame:RegisterEvent("PLAYER_LOGOUT")
+frame:RegisterEvent("PLAYER_XP_UPDATE")
 
 frame:SetScript("OnEvent", function(_, event)
-    if event == "PLAYER_LOGOUT" then
+    if event == "PLAYER_XP_UPDATE" then
+        HV.TrackXP()
+    elseif event == "PLAYER_LOGOUT" then
         snapshot("logout")
     elseif event == "PLAYER_LOGIN" then
         scheduleSnapshot("login")
@@ -1575,6 +1744,7 @@ frame:SetScript("OnEvent", function(_, event)
         makePanel()
         if showBox and showBox.SetChecked then showBox:SetChecked(not db().minimapHidden) end
         print(PREFIX .. "v" .. VERSION .. " loaded. Click the HermesVale minimap button or type /hv. HUD: " .. HUD_HOTKEY .. ".")
+        HV.StartCombatLog()
     else
         scheduleSnapshot(event)
     end

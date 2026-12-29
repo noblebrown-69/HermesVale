@@ -581,5 +581,53 @@ check(ox == -10 and oy == 14 and d ~= nil and d.kind == 6 and d.payload == strin
       "dock: /hv dock nudge saves offset and paints i16 nudge")
 check(#sent == 0, "dock: no chat messages were sent at all")
 
+-- ---- v0.4: auto combat log, objectives, XP, live state ----------------------
+local logging, logs = false, {}
+function LoggingCombat(...)
+    if select("#", ...) > 0 then logging = (...) logs[#logs + 1] = logging end
+    return logging
+end
+HV.StartCombatLog()
+check(logging and chat[#chat]:find("combat logging on"), "log: starts combat logging with a one-line notice")
+local n = #logs
+HV.StartCombatLog()
+check(#logs == n, "log: leaves running combat logging alone")
+SlashCmdList.HERMESVALE("log")
+check(HermesValeDB.autoLog == false and not logging and not HV.StartCombatLog(), "log: /hv log toggles off and saves the choice")
+SlashCmdList.HERMESVALE("log on")
+check(HermesValeDB.autoLog == true and logging, "log: /hv log on resumes")
+
+local clock, xp = 1700000000, 1000
+function time() return clock end
+function UnitXP() return xp end
+function UnitXPMax() return 20000 end
+function GetQuestLogCompletionText() return "Return to Sergra Darkthorn." end
+C_QuestLog = {
+    GetNumQuestLogEntries = function() return 1 end,
+    GetInfo = function() return { title = "Disrupt the Attacks", questID = 871, level = 12 } end,
+    IsComplete = function() return false end,
+    GetQuestObjectives = function() return { { text = "Razormane Thornweaver slain: 5/8", type = "monster", numFulfilled = 5, numRequired = 8, finished = false } } end,
+}
+issecretvalue = function(v) return v == "<secret>" end
+HV.TrackXP()
+clock, xp = clock + 120, xp + 400
+events.scripts.OnEvent(events, "PLAYER_XP_UPDATE")
+local row = HermesValeDB.xpLedger.Tester["The Barrens"]
+check(row and row.xp == 400 and row.secs == 120, "xp: ledger records XP and seconds per zone")
+SlashCmdList.HERMESVALE("snapshot")
+local q = HermesValeDB.quests[1]
+check(q.objectives and q.objectives[1].have == 5 and q.turnIn == "Return to Sergra Darkthorn." and HermesValeDB.character.xp == 1400, "snapshot: objectives, turn-in text and XP")
+for _ = 1, 40 do tick(0.5) end
+SlashCmdList.HERMESVALE("debrief")
+tick(0.01)
+local live = decodeStrip()
+check(live and live.kind == 7 and live.payload:find("Q|871|0|5", 1, true), "live state: frame precedes an in-game question")
+check(not HV.SendLiveState(), "live state: unchanged state is not resent")
+local asked
+for _ = 1, 6 do tick(0.5) local f = decodeStrip() if f and f.kind == 1 then asked = f.payload:sub(9) end end
+check(asked == "/debrief", "debrief: /hv debrief is forwarded to the HUD")
+function UnitXP() return "<secret>" end
+check(HV.TrackXP() == nil, "xp: secret values are ignored")
+issecretvalue = nil
 out(passed .. "/" .. (passed + failed) .. " harness checks passed")
 os.exit(failed == 0 and 0 or 1)
