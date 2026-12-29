@@ -81,6 +81,7 @@ void printUsage() {
               << "  --wowhead <query>      run a Wowhead Classic lookup from the CLI and exit\n"
               << "  --bot <id>             bot id/name to use with --ask\n"
               << "  --context              print the context block a question would carry and exit\n"
+              << "  --replay               replay the whole newest combat log into the journal and exit\n"
               << "  --ask <question>       ask a configured bot from the CLI and exit\n"
               << "  --watch-wow            start hidden; stay resident and follow the WoW process\n"
               << "                         (show/hide with " << hv::kDefaultHotkey << " or --toggle)\n"
@@ -1566,7 +1567,7 @@ int selfTest(const std::string& wowRoot, const std::string& configPath, const fs
 
         check(t.save() && t.journalRef() == "knowledge/live/character-aldric.md" && journalFileName("../x/y") == "character-xy.md", "journal: written under a safe name");
         const std::string j1 = t.journalText();
-        check(has(j1, "Death, killed by | Defias Pillager | Westfall") && has(j1, "Leveling in Westfall | 3600 XP/hr") && has(j1, "| 2 deaths | 2 kills") && has(j1, "avg fight"),
+        check(has(j1, "Death, killed by | Defias Pillager | Westfall") && has(j1, "Leveling in Westfall | 3600 XP/hr") && has(j1, "| 2 deaths | 2 kills") && has(j1, "per fight: ") && !has(j1, "avg ") && has(j1, "start time in UTC"),
               "journal: deaths, XP by zone, sessions, fight averages");
         CombatTracker again;
         again.configure(dir, {});
@@ -1609,6 +1610,90 @@ int selfTest(const std::string& wowRoot, const std::string& configPath, const fs
         PixelFrame pf; pf.type = PixelMsgType::LiveState; pf.seq = 9; pf.payload = "S|A|1|0|0|Z";
         PixelFrame pd; PixelMessage pm; PixelAssembler pa;
         check(decodePixelFrame(encodePixelFrame(pf), pd) && pa.feed(pd, pm) && pm.text == pf.payload, "pixel bridge: live state frame");
+        // v0.4.1: kill attribution, debrief checks, live objectives, voice rules.
+        const std::vector<std::string> real = {  // lines from a recorded dungeon run, players renamed
+            R"(12/29/2026 01:11:38.560-7  ZONE_CHANGE,0,"The Deadmines",0)",
+            R"(12/29/2026 01:12:18.520-7  SPELL_DAMAGE,Player-1-0C,"Brenna-Vale-Normal-US",0x512,0x80000000,Creature-0-1-0-1-594-00003368B3,"Defias Henchman",0xa48,0x80000000,20414,"Judgement of Fury",0x2,Creature-0-1-0-1-594-00003368B3,0000000000000000,645,1155,64,0,685,0,0,0,1,0,0,0,-11185.42,1577.84,1415,5.3721,15,510,254,-1,2,0,0,0,1,nil,nil,ST)",
+            R"(12/29/2026 01:12:19.073-7  PARTY_KILL,Player-1-0C,"Brenna-Vale-Normal-US",0x512,0x80000000,Creature-0-1-0-1-594-00003368B3,"Defias Henchman",0xa48,0x80000000,0)",
+            R"(12/29/2026 01:12:19.073-7  UNIT_DIED,0000000000000000,nil,0x80000000,0x80000000,Creature-0-1-0-1-594-00003368B3,"Defias Henchman",0xa48,0x80000000,0)",
+            R"(12/29/2026 01:12:27.410-7  SPELL_DAMAGE,Player-1-0C,"Brenna-Vale-Normal-US",0x512,0x80000000,Creature-0-1-0-1-1726-0000336809,"Defias Magician",0xa48,0x80000000,20414,"Judgement of Fury",0x2,Creature-0-1-0-1-1726-0000336809,0000000000000000,1023,1281,49,0,367,0,0,0,0,1712,1712,0,-11238.98,1551.49,1415,0.7508,16,258,257,-1,2,0,0,0,nil,nil,nil,ST)",
+            R"(12/29/2026 01:12:30.757-7  SWING_DAMAGE,Player-1-0A,"Aldric-Vale-Normal-US",0x511,0x80000000,Creature-0-1-0-1-1726-0000336809,"Defias Magician",0x10a48,0x80000000,Player-1-0A,0000000000000000,1344,1344,584,80,1445,0,0,0,1,131,1000,0,-11240.10,1554.66,1415,3.6137,17,144,84,-1,1,0,0,0,1,nil,nil)",
+            R"(12/29/2026 01:12:31.420-7  PARTY_KILL,Player-1-0C,"Brenna-Vale-Normal-US",0x512,0x80000000,Creature-0-1-0-1-1726-0000336809,"Defias Magician",0x10a48,0x80000000,0)",
+            R"(12/29/2026 01:12:31.420-7  UNIT_DIED,0000000000000000,nil,0x80000000,0x80000000,Creature-0-1-0-1-1726-0000336809,"Defias Magician",0x10a48,0x80000000,0)",
+            R"(12/29/2026 01:12:34.511-7  SWING_DAMAGE,Player-1-0C,"Brenna-Vale-Normal-US",0x512,0x80000000,Creature-0-1-0-1-1727-0000336827,"Defias Worker",0xa48,0x80000000,Player-1-0C,0000000000000000,4656,4656,990,325,6497,0,0,112,0,2944,3617,0,-11258.33,1564.10,1415,3.7259,61,221,124,-1,1,0,0,0,1,nil,nil)",
+            R"(12/29/2026 01:12:34.513-7  PARTY_KILL,Player-1-0C,"Brenna-Vale-Normal-US",0x512,0x80000000,Creature-0-1-0-1-1727-0000336827,"Defias Worker",0xa48,0x80000000,0)",
+            R"(12/29/2026 01:12:34.513-7  UNIT_DIED,0000000000000000,nil,0x80000000,0x80000000,Creature-0-1-0-1-1727-0000336827,"Defias Worker",0xa48,0x80000000,0)",
+            R"(12/29/2026 01:13:00.253-7  SWING_DAMAGE,Player-1-0A,"Aldric-Vale-Normal-US",0x511,0x80000000,Creature-0-1-0-1-1727-0000336B80,"Defias Worker",0x10a48,0x80000000,Player-1-0A,0000000000000000,1302,1344,584,80,1445,0,0,0,1,90,1000,0,-11248.63,1589.28,1415,2.3418,17,62,84,-1,1,0,0,0,nil,nil,nil)",
+            R"(12/29/2026 01:13:10.764-7  PARTY_KILL,Player-1-0A,"Aldric-Vale-Normal-US",0x511,0x80000000,Creature-0-1-0-1-1727-0000336B80,"Defias Worker",0x10a48,0x80000000,0)",
+            R"(12/29/2026 01:13:10.818-7  UNIT_DIED,0000000000000000,nil,0x80000000,0x80000000,Creature-0-1-0-1-1727-0000336B80,"Defias Worker",0x10a48,0x80000000,0)",
+        };
+        const fs::path dir2 = dir.parent_path() / "live2";
+        CombatTracker grp;
+        grp.configure(dir2, {});
+        Snapshot gs; gs.valid = true; gs.name = "Aldric"; gs.faction = "Alliance"; gs.race = "Night Elf"; gs.klass = "Warrior"; gs.zone = "Westfall";
+        gs.quests = {Quest{"Bare", 40, 1, false}, Quest{"Old", 41, 1, false}};
+        grp.setSnapshot(gs);
+        grp.feed(parse(std::string("12/29/2026 01:11:40.000-7  SPELL_CAST_SUCCESS," + me + "," + me + ",2457,\"Battle Stance\",0x1")));   // identifies the player
+        for (const auto& l : real) grp.feed(parse(l));
+        grp.tick(decodeCombatEvent(parse(real.back())).epoch + 600);
+        grp.save();
+        const std::string gsum = grp.summary(), gj = grp.journalText();
+        check(has(gsum, "Kills this session 2: ") && has(gsum, "Defias Magician x1") && has(gsum, "Defias Worker x1") && !has(gsum, "Henchman"),
+              "kills: own killing blow and assisted kills count, others' kills do not");
+        check(has(gsum, "Group kills (by others in your group): 2") && has(gj, "| 2 kills (+2 group kills) |"), "kills: group kills are counted separately");
+        check(!has(gj, "Henchman") && has(gj, "Defias Magician | The Deadmines | 1 kills | 1/0/0/0/0/0/0") && has(gj, "Defias Worker | The Deadmines | 1 kills, per fight: 10s, 62 dealt, 0 taken"),
+              "kills: group fights stay out of solo per-fight stats");
+        CombatTracker grp2; grp2.configure(dir2, {}); grp2.setSnapshot(gs);
+        check(grp2.journalText() == gj, "journal: group kills round-trip");
+        CombatTracker pet;
+        pet.feed(parse(at(0) + "SWING_DAMAGE," + me + "," + mob(1, "Wolf") + ",10,0,1,0,0,0,nil,nil,nil"));
+        pet.feed(parse(at(1) + "PARTY_KILL,Pet-0-1-1,\"Fang\",0x1111,0x0," + mob(2, "Boar") + ",0"));
+        check(has(pet.summary(), "Kills this session 1: Boar x1"), "kills: the player's pet earns credit");
+
+        grp.applyLiveState("S|Aldric|19|0|0|Westfall\nQ|40|0|3,1|Bare|monster|5|3/5 Goretusk slain|2\nO|40|2|item|4|1/4 Goretusk Liver\nQ|41|0|2", t0);
+        const auto& gq = grp.view().quests;
+        check(gq.size() == 2 && questProgress(gq[0]) == "3/5 Goretusk, 1/4 Goretusk Liver" && !gq[0].partial && gq[1].objectives.empty(),
+              "quests: live state creates objectives for known quests");
+        grp.applyLiveState("S|Aldric|19|0|0|Westfall\nQ|40|0|4,1", t0 + 5);
+        check(questProgress(grp.view().quests[0]) == "4/5 Goretusk, 1/4 Goretusk Liver", "quests: later counts update created objectives");
+
+        CombatTracker calm;
+        calm.setSnapshot(gs);
+        log.clear();
+        log.push_back(at(0) + "ZONE_CHANGE,0,\"Westfall\",0");
+        hit(1, 1, "Defias Pillager", 300); burn(5, 1, "Defias Pillager", 92, 900); kill(9, 1, "Defias Pillager");
+        log.push_back(at(100) + "PARTY_KILL,Player-1-0C,\"Brenna\",0x512,0x0," + mob(2, "Gilnid") + ",0");
+        for (const auto& l : log) calm.feed(parse(l));
+        calm.tick(t0 + 600);
+        const std::string cp = calm.debriefPrompt();
+        const DebriefCheck chk = calm.debriefCheck();
+        check(!has(cp, "<mob>") && !has(cp, "twice") && !has(cp, "like \"") && has(cp, "Biggest hits taken: Fireball from Defias Pillager for 92") &&
+              has(cp, "Use only the facts") && has(cp, "no tactics") && has(cp, "no PvP") && has(cp, "1 group kills"), "debrief: no example lesson, hits with source and spell");
+        check(debriefProblem(chk, "Saved: Defias Pillagers in Westfall hit Aldric with Fireball for 92.").empty() &&
+              debriefProblem(chk, "Noted. The Defias Pillager's Fireball did 92 damage.").empty(), "debrief check: accepts replies that fit the facts");
+        check(has(debriefProblem(chk, "Saved: a Defias Pillager killed Aldric twice."), "0 deaths") &&
+              debriefProblem(chk, "Saved: Aldric was nearly killed by a Defias Pillager.").empty(), "debrief check: no 'killed' without deaths");
+        check(has(debriefProblem(chk, "Saved: Gilnid hits hard."), "Gilnid") && has(debriefProblem(chk, "Saved one lesson: Hogger Brutes hit for 90."), "Hogger Brutes") &&
+              has(debriefProblem(chk, "I saved that Murlocs in Westfall hit hard."), "Murlocs"), "debrief check: mobs outside the facts are caught");
+        const std::string fix = debriefCorrection(chk, "it says x");
+        check(fix.rfind("[HermesVale session debrief]", 0) == 0 && has(fix, "memory tool") && has(fix, "Fireball from Defias Pillager for 92"), "debrief check: correction repeats the facts");
+        check(stripPvpCloser("Saved one fact. Now queue for a battleground, champion, and crush them.") == "Saved one fact." &&
+              stripPvpCloser("Saved 1.5 things. Done.") == "Saved 1.5 things. Done." && stripPvpCloser("Queue for a battleground.") == "Queue for a battleground.",
+              "debrief: PvP closer is stripped");
+
+        GameContext vc; fillTracked(grp, vc);
+        const fs::path vf = dir.parent_path() / "voice.txt";
+        writeFile(vf, "# rules\n[all]\nBe brief.\n[alliance]\nHail, {race}.\n[horde]\nBegone, {race}.\n");
+        AppConfig vcfg;
+        parseAppConfig("voice_rules = " + vf.string() + "\n[bot.a]\nkind = hermes_local\n[bot.b]\nkind = hermes_local\nvoice_rules = off\n", vcfg, err);
+        finalizeConfig(vcfg);
+        check(vcfg.bots.size() >= 2 && has(voiceRules(vcfg.bots[0], vc), "Be brief. Hail, Night Elf.") && voiceRules(vcfg.bots[1], vc).empty(), "voice rules: file section for the snapshot's faction");
+        check(has(voiceRules(bot, vc), "is Alliance") && voiceRules(other, vc).empty(), "voice rules: generic default for local Hermes bots only");
+        vc.snapshot.faction = "Horde"; vc.snapshot.race = "Orc";
+        check(vcfg.bots.size() >= 2 && has(voiceRules(vcfg.bots[0], vc), "Begone, Orc.") && !has(voiceRules(vcfg.bots[0], vc), "Hail"), "voice rules: follow a faction change");
+        vc.debrief = true;
+        check(voiceRules(bot, vc).empty(), "voice rules: left out of debriefs");
+        check(has(buildContextBlock(vc), "Race: Orc") && !has(buildContextBlock(vc), "Human"), "context: race comes from the snapshot");
         std::error_code ec; fs::remove_all(dir.parent_path().parent_path(), ec);
     }
 
@@ -1627,7 +1712,7 @@ fs::path exeDirectory(const char* argv0) {
 
 int main(int argc, char** argv) {
     bool version = false, test = false, demo = false, doInstallAddon = false, forceInstall = false;
-    bool watchWow = false, doToggle = false, showContext = false;
+    bool watchWow = false, doToggle = false, showContext = false, replay = false;
     std::string wowRoot, configPath, wowheadQuery, askBot, askQuestion;
     hv::HudOptions hud;
     hud.exeDir = exeDirectory(argv[0]);
@@ -1648,6 +1733,8 @@ int main(int argc, char** argv) {
             watchWow = true;
         } else if (arg == "--context") {
             showContext = true;
+        } else if (arg == "--replay") {
+            replay = true;
         } else if (arg == "--toggle") {
             doToggle = true;
         } else if (arg == "--help" || arg == "-h") {
@@ -1701,7 +1788,7 @@ int main(int argc, char** argv) {
         return r.ok ? 0 : 1;
     }
 
-    if (!askQuestion.empty() || showContext) {
+    if (!askQuestion.empty() || showContext || replay) {
         hv::AppConfig cfg;
         std::string cfgErr;
         const fs::path cfgPath = hv::findConfigFile(configPath, hud.exeDir);
@@ -1739,12 +1826,30 @@ int main(int argc, char** argv) {
         {
             hv::CombatTracker tracker;
             hv::attachTracker(tracker, cfg, lcfg);
-            tracker.setNotBefore(static_cast<long long>(std::time(nullptr)) - 4 * 3600);
+            if (replay) tracker.setNotBefore(1);   // the whole log, ignoring lines already debriefed
+            else tracker.setNotBefore(static_cast<long long>(std::time(nullptr)) - 4 * 3600);
+            if (replay) ctx.snapshot.updated = 0;   // the ledger cannot be split across past sessions
             if (ctx.hasSnapshot) tracker.setSnapshot(ctx.snapshot);
             if (!d.foreverDir.empty()) {
                 hv::CombatLogTail tail(d.foreverDir / "Logs");
-                tail.setSink([&](const hv::CombatEvent& e) { tracker.feed(e); });
+                auto closeSession = [&] {
+                    if (!tracker.lastActivity()) return;
+                    tracker.tick(tracker.lastActivity() + 3600);
+                    std::cout << "== Summary\n" << tracker.summary() << "== Debrief\n" << tracker.debriefPrompt();
+                    tracker.setDebriefed(true);
+                    tracker.endSession();
+                };
+                tail.setSink([&](const hv::CombatEvent& e) {
+                    if (replay && tracker.lastActivity() && hv::decodeCombatEvent(e).epoch - tracker.lastActivity() > cfg.debriefIdleMinutes * 60LL) closeSession();
+                    tracker.feed(e);
+                });
                 while (tail.poll()) {}
+                if (replay) {
+                    closeSession();
+                    tracker.save();
+                    std::cout << "== Journal " << tracker.journalPath().string() << "\n" << tracker.journalText();
+                    return 0;
+                }
                 ctx.logFound = tail.hasFile();
                 ctx.logZone = tail.zone();
             }
@@ -1753,7 +1858,8 @@ int main(int argc, char** argv) {
                 if (!hv::prepareDebrief(tracker, *chosen, false, ctx, askQuestion)) { std::cerr << askQuestion << "\n"; return 1; }
             } else hv::fillTracked(tracker, ctx);
         }
-        if (showContext) { std::cout << hv::buildContextBlock(ctx); return 0; }
+        if (replay) { std::cerr << "No WoW folder found\n"; return 1; }
+        if (showContext) { std::cout << hv::buildContextBlock(ctx) << hv::voiceRules(*chosen, ctx); return 0; }
         const auto t0 = std::chrono::steady_clock::now();
         hv::BotWorker worker;
         const std::uint64_t reqId = worker.ask(*chosen, askQuestion, ctx, lcfg, cfg.discord);

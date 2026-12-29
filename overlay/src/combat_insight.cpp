@@ -86,7 +86,7 @@ bool isPlayer(const std::string& g, unsigned f) { return starts(g, "Player-") ||
 // Other players' names are never recorded.
 std::string who(const std::string& name, const std::string& g, unsigned f) {
     if (isPlayer(g, f)) return "Enemy player";
-    if (starts(g, "Pet-") || (f & 0x3000)) return "Enemy pet";
+    if (starts(g, "Pet-") || ((f & 0x3000) && (f & 0x100))) return "Enemy pet";   // NPC summons keep their names
     return name.empty() ? "Unknown" : clean(name, 40);
 }
 std::string key(const std::string& mob, const std::string& zone) { return mob + "|" + (zone.empty() ? "Unknown zone" : zone); }
@@ -133,7 +133,7 @@ std::vector<std::pair<std::string, XpRow>> fastest(const std::map<std::string, X
 }
 std::string avgs(const MobStats& s) {
     std::string o = to_string(s.kills) + " kills";
-    if (s.fights) o += ", avg fight " + dur(s.secs / s.fights) + ", avg dealt " + to_string(s.dealt / s.fights) + ", avg taken " + to_string(s.taken / s.fights);
+    if (s.fights) o += ", per fight: " + dur(s.secs / s.fights) + ", " + to_string(s.dealt / s.fights) + " dealt, " + to_string(s.taken / s.fights) + " taken";
     if (s.deaths) o += ", killed me " + to_string(s.deaths);
     if (s.close) o += ", nearly killed me " + to_string(s.close);
     return o;
@@ -241,6 +241,7 @@ void CombatTracker::resetSession() {
     kills_.clear(); credited_.clear(); engaged_.clear(); warned_.clear();
     mishaps_.clear(); sessionMobs_.clear(); sessionXp_.clear(); settled_.clear();
     doneBefore_.clear();
+    topHits_.clear(); groupMobs_.clear(); allyKill_ = 0;
     for (const auto& q : view_.quests) if (q.complete) doneBefore_.insert(qkey(q));
 }
 
@@ -257,6 +258,7 @@ void CombatTracker::setSnapshot(const Snapshot& s) {
     }
     base_ = s;
     settled_.clear();
+    liveCounts_.clear();
     if (other) load();
     absorbXp(s.updated);
     rebuild();
@@ -267,9 +269,10 @@ void CombatTracker::setSnapshot(const Snapshot& s) {
     }
 }
 
-// S|name|level|xp|max|zone   X|xp|secs   Q|id|done|counts[|title|type|need|text|total]
+// S|name|level|xp|max|zone   X|xp|secs   Q|id|done|counts[|title|type|need|text|total]   O|id|index|type|need|text
 void CombatTracker::applyLiveState(const std::string& payload, long long now) {
     bool ok = false;
+    auto count = [](const std::string& s) { return static_cast<int>(std::min(num(s), 100000LL)); };
     for (const auto& line : split(payload, "\n")) {
         const auto f = split(line, "|");
         if (f[0] == "S" && f.size() >= 6 && !f[1].empty()) {
@@ -291,21 +294,38 @@ void CombatTracker::applyLiveState(const std::string& payload, long long now) {
         } else if (f[0] == "Q" && f.size() >= 4) {
             const long long id = num(f[1]);
             auto it = std::find_if(base_.quests.begin(), base_.quests.end(), [&](const Quest& q) { return q.questID == id; });
+            const bool described = f.size() >= 9;
             if (it == base_.quests.end()) {
-                if (f.size() < 9 || f[4].empty() || base_.quests.size() >= 60) continue;
+                if (!described || f[4].empty() || base_.quests.size() >= 60) continue;
                 Quest q;
-                q.questID = id; q.title = clean(f[4]); q.partial = num(f[8]) > 1;
-                q.objectives.push_back({clean(f[7], 80), clean(f[5], 16), 0, static_cast<int>(std::min(num(f[6]), 100000LL)), false});
+                q.questID = id; q.title = clean(f[4]);
                 it = base_.quests.insert(base_.quests.end(), q);
+            }
+            // Older or logout-time snapshots list quests without objectives.
+            if (described && it->objectives.empty()) {
+                it->partial = num(f[8]) > 1;
+                it->objectives.push_back({clean(f[7], 80), clean(f[5], 16), 0, count(f[6]), false});
             }
             const auto counts = split(f[3], ",");
             it->complete = f[2] == "1";
             for (std::size_t i = 0; i < counts.size() && i < it->objectives.size(); ++i) {
                 Objective& o = it->objectives[i];
-                o.have = static_cast<int>(std::min(num(counts[i]), 100000LL));
+                o.have = count(counts[i]);
                 if (o.need > 0) o.done = o.have >= o.need;
             }
+            if (described) liveCounts_[id] = counts;
             settled_[id] = now;
+        } else if (f[0] == "O" && f.size() >= 6) {
+            const long long id = num(f[1]);
+            auto it = std::find_if(base_.quests.begin(), base_.quests.end(), [&](const Quest& q) { return q.questID == id; });
+            const auto lc = liveCounts_.find(id);
+            if (it == base_.quests.end() || lc == liveCounts_.end()) continue;
+            const std::size_t i = it->objectives.size();
+            if (num(f[2]) != static_cast<long long>(i + 1) || i >= lc->second.size() || i >= 8) continue;
+            Objective o{clean(f[5], 80), clean(f[3], 16), count(lc->second[i]), count(f[4]), false};
+            o.done = o.need > 0 && o.have >= o.need;
+            it->objectives.push_back(o);
+            it->partial = it->objectives.size() < lc->second.size();
         }
     }
     if (ok) rebuild();
@@ -362,7 +382,7 @@ void CombatTracker::feed(const CombatEvent& e) {
         else return;
     }
     const long long now = c.epoch;
-    const bool fromMe = c.srcGuid == me_ || ((c.srcFlags & 1) && !isPlayer(c.srcGuid, c.srcFlags));
+    const bool fromMe = c.srcGuid == me_ || (((c.srcFlags & 1) || (c.infoGuid == c.srcGuid && c.ownerGuid == me_)) && !isPlayer(c.srcGuid, c.srcFlags));
     const bool toMe = c.dstGuid == me_;
     if (inFight_ && now - cur_.end > kFightGap) closeFight();
 
@@ -371,6 +391,7 @@ void CombatTracker::feed(const CombatEvent& e) {
             cur_ = Fight{};
             cur_.start = now;
             cur_.zone = zone();
+            cur_.shared = allyKill_ && now - allyKill_ <= kFightGap;
             inFight_ = true;
             if (const long long n = deathsBy(mob); live_ && n >= 2 && warned_.insert(mob).second)
                 insights_.push_back({false, "Careful: " + mob, mob + " has killed you " + to_string(n) + " times.",
@@ -387,16 +408,31 @@ void CombatTracker::feed(const CombatEvent& e) {
             if (ev == "UNIT_DIED" && e.raw.back() != '1') noteDeath(now);   // trailing 1 = feign death
             return;
         }
-        const bool credit = ev == "PARTY_KILL" ? (fromMe || (c.srcFlags & 7)) : engaged_.count(c.dstGuid) > 0;
-        if (!credit || std::find(credited_.begin(), credited_.end(), c.dstGuid) != credited_.end()) return;
+        // A kill is the player's when they or their pet landed it or damaged the mob.
+        const bool ally = ev == "PARTY_KILL" && !fromMe && (c.srcFlags & 6);
+        const bool credit = (ev == "PARTY_KILL" && fromMe) || engaged_.count(c.dstGuid) > 0;
+        if ((!credit && !ally) || std::find(credited_.begin(), credited_.end(), c.dstGuid) != credited_.end()) return;
         credited_.push_back(c.dstGuid);
         if (credited_.size() > 64) credited_.pop_front();
         engaged_.erase(c.dstGuid);
         const std::string mob = who(e.dest, c.dstGuid, c.dstFlags), k = key(mob, zone());
-        engage(c.dstGuid, mob);
-        cur_.dealtTo[mob] += 0;
-        ++kills_[mob]; ++session_.kills; ++sessionMobs_[k].kills;
-        if (now > mark_) { ++mobs_[k].kills; dirty_ = true; }
+        if (ally) {
+            allyKill_ = now;
+            if (inFight_) cur_.shared = true;
+        }
+        if (credit) {
+            engage(c.dstGuid, mob);
+            cur_.dealtTo[mob] += 0;
+            ++kills_[mob]; ++session_.kills; ++sessionMobs_[k].kills;
+            if (now > mark_) { ++mobs_[k].kills; dirty_ = true; }
+        } else {
+            ++session_.group;
+            if (groupMobs_.size() < 200) groupMobs_.insert(mob);
+            if (!session_.start) session_.start = now;
+            lastActivity_ = session_.end = now;
+            dirty_ = dirty_ || now > mark_;
+        }
+        // Group kills still count toward quest objectives.
         recentKills_.emplace_back(mob, now);
         if (recentKills_.size() > 1000) recentKills_.pop_front();
         rebuild();
@@ -419,6 +455,11 @@ void CombatTracker::feed(const CombatEvent& e) {
                 cur_.hits.push_back(cur_.lastHit);
                 std::stable_sort(cur_.hits.begin(), cur_.hits.end(), [](const Hit& a, const Hit& b) { return a.amount > b.amount; });
                 if (cur_.hits.size() > 2) cur_.hits.resize(2);
+                auto same = std::find_if(topHits_.begin(), topHits_.end(), [&](const Hit& h) { return h.source == mob && h.spell == cur_.lastHit.spell; });
+                if (same == topHits_.end()) topHits_.push_back(cur_.lastHit);
+                else if (same->amount < c.amount) *same = cur_.lastHit;
+                std::stable_sort(topHits_.begin(), topHits_.end(), [](const Hit& a, const Hit& b) { return a.amount > b.amount; });
+                if (topHits_.size() > 3) topHits_.resize(3);
             }
         }
     } else if (cast && fromMe && !toMe && (c.dstFlags & 0x40)) {
@@ -467,6 +508,7 @@ void CombatTracker::closeFight() {
     const long long secs = std::max(1LL, cur_.end - cur_.start);
     auto foes = cur_.dealtTo;
     for (const auto& [m, n] : cur_.takenFrom) foes[m] += 0;
+    if (cur_.shared) foes.clear();   // per-fight averages describe solo fights only
     for (const auto& [m, dealt] : foes) {
         const auto t = cur_.takenFrom.find(m);
         auto add = [&](MobStats& s) { ++s.fights; s.secs += secs; s.dealt += dealt; s.taken += t == cur_.takenFrom.end() ? 0 : t->second; };
@@ -524,6 +566,7 @@ std::string CombatTracker::summary() const {
     Strs items;
     for (const auto& [m, n] : k) items.push_back(m + " x" + to_string(n));
     append(o, join("Kills this session " + to_string(session_.kills) + ": ", items, ", ", 115), cap);
+    if (session_.group) append(o, "Group kills (by others in your group): " + to_string(session_.group), cap);
     XpRow all;
     for (const auto& [z, r] : sessionXp_) { all.xp += r.xp; all.secs += r.secs; }
     if (all.secs >= kXpMinSecs && perHour(all) > 0)
@@ -539,20 +582,32 @@ bool CombatTracker::worthDebrief(bool automatic) const {
 
 std::string CombatTracker::debriefPrompt() const {
     if (!session_.fights && !inFight_ && fastest(sessionXp_).empty()) return {};
-    const std::size_t cap = kDebriefCap;
     const std::string name = base_.name.empty() ? "player" : clean(base_.name, 30), tag = "WoW " + name + ":";
-    std::string o = "[HermesVale session debrief] This is not an ordinary question. I, the player, explicitly tell you to call your memory tool now "
-        "(target memory, one batch of operations). Save the 1-2 most useful lasting lessons from this WoW session as short factual entries starting \"" + tag + "\", "
-        "like \"" + tag + " <mob> in <zone> killed " + name + " twice with <ability> for about <n>.\" "
+    std::set<std::string> listed;
+    return "[HermesVale session debrief] This is not an ordinary question. I, the player, explicitly tell you to call your memory tool now "
+        "(target memory, one batch of operations). Save the 1-2 most useful facts from this WoW session as short plain observations starting \"" + tag + "\". "
         "Patch an existing \"" + tag + "\" entry on the same topic instead of duplicating it, and keep at most 6 such entries. "
-        "State what happened and at most one plain takeaway; never assume tactics you did not observe, and skip quest progress. Use only the facts below. Do not search the knowledge base or edit skills. Then tell me in 1-2 sentences what you saved.\n\n";
+        "Use only the facts listed below, with each spell tied to the mob listed with it. Add no tactics, advice, takeaways or guesses. "
+        "Name no other mobs and skip quest progress." + std::string(session_.deaths ? "" : " There were 0 deaths, so never write the word killed.") +
+        " Do not search the knowledge base or edit skills. Then tell me in 1-2 sentences what you saved. "
+        "This overrides persona rules: no PvP or battleground closing line.\n\n" + debriefFacts(listed);
+}
+
+std::string CombatTracker::debriefFacts(std::set<std::string>& listed) const {
+    const std::size_t cap = kDebriefCap - 900;
+    const std::string name = base_.name.empty() ? "player" : clean(base_.name, 30);
+    std::string o;
     append(o, "Session facts: " + dur(session_.end - session_.start) + " of combat time, " + to_string(session_.fights + (inFight_ ? 1 : 0)) + " fights, " +
-              to_string(session_.kills) + " kills, " + to_string(session_.deaths) + " deaths.", cap);
+              to_string(session_.kills) + " kills, " + (session_.group ? to_string(session_.group) + " group kills by others, " : "") +
+              to_string(session_.deaths) + " deaths.", cap);
     for (bool d : {true, false}) {
         int n = 0;
         for (auto it = mishaps_.rbegin(); it != mishaps_.rend() && n < 3; ++it)
-            if (it->died == d) { ++n; append(o, (d ? "Killed by " : "Close call vs ") + describe(*it, true), cap); }
+            if (it->died == d) { ++n; listed.insert(it->mob); append(o, (d ? "Killed by " : "Close call vs ") + describe(*it, true), cap); }
     }
+    Strs hs;
+    for (const auto& h : topHits_) { hs.push_back(h.spell + " from " + h.source + " for " + to_string(h.amount) + (h.crit ? " crit" : "")); listed.insert(h.source); }
+    append(o, join("Biggest hits taken: ", hs, "; ", 260), cap);
     const auto mobs = ranked(sessionMobs_);
     std::set<std::string> noted;
     for (const auto& [k, s] : mobs) {
@@ -570,11 +625,126 @@ std::string CombatTracker::debriefPrompt() const {
         if (touched) qs.push_back(clean(q.title) + " " + questProgress(q));
     }
     append(o, join("Quests: ", qs, "; ", 300), cap);
-    for (std::size_t i = 0; i < mobs.size() && i < 6; ++i) {
-        const auto k = split(mobs[i].first, "|");
-        append(o, k[0] + " in " + k[1] + ": " + avgs(mobs[i].second), cap);
+    int shown = 0;
+    for (const auto& [k, s] : mobs) {
+        if (!s.fights || starts(k, "Environment|")) continue;   // only fought alongside a group, or not a mob
+        if (shown++ == 6) break;
+        const auto p = split(k, "|");
+        listed.insert(p[0]);
+        append(o, p[0] + " in " + p[1] + ": " + avgs(s), cap);
     }
     return o;
+}
+
+DebriefCheck CombatTracker::debriefCheck() const {
+    DebriefCheck c;
+    std::set<std::string> listed;
+    c.facts = debriefFacts(listed);
+    c.deaths = session_.deaths;
+    std::set<std::string> seen = groupMobs_;
+    for (const auto& [k, s] : sessionMobs_) seen.insert(split(k, "|")[0]);
+    for (const auto& m : seen)
+        if (!listed.count(m) && c.facts.find(m) == std::string::npos && !starts(m, "Enemy ") && m != "Unknown") c.omitted.push_back(m);
+    return c;
+}
+
+namespace {
+// Words of a text; a lone "" marks punctuation that ends a name.
+Strs words(const std::string& s) {
+    Strs out;
+    std::string w;
+    for (std::size_t i = 0; i <= s.size(); ++i) {
+        const unsigned char ch = i < s.size() ? static_cast<unsigned char>(s[i]) : '.';
+        if (std::isalnum(ch) || ((ch == '\'' || ch == '-') && !w.empty())) { w += static_cast<char>(ch); continue; }
+        if (!w.empty()) {
+            if (w.size() > 2 && w.compare(w.size() - 2, 2, "'s") == 0) w.resize(w.size() - 2);
+            while (!w.empty() && (w.back() == '\'' || w.back() == '-')) w.pop_back();
+            out.push_back(w);
+            w.clear();
+        }
+        if (ch != ' ' && (out.empty() || !out.back().empty())) out.push_back("");
+    }
+    return out;
+}
+bool sameWord(const std::string& a, const std::string& b) {   // tolerates plurals
+    const std::string x = lower(a), y = lower(b);
+    if (x == y) return true;
+    for (const auto& [s, p] : {std::pair{x, y}, std::pair{y, x}})
+        if (p == s + "s" || p == s + "es" || (s.size() > 3 && s.back() == 'f' && p == s.substr(0, s.size() - 1) + "ves") ||
+            (s.size() > 3 && s.compare(s.size() - 3, 3, "man") == 0 && p == s.substr(0, s.size() - 3) + "men")) return true;
+    return false;
+}
+bool has(const std::string& s, const char* w) { return s.find(w) != std::string::npos; }
+}  // namespace
+
+std::string debriefProblem(const DebriefCheck& c, const std::string& reply) {
+    std::string low = lower(reply);
+    if (c.deaths == 0) {
+        for (std::string ok : {"nearly killed", "almost killed", "not killed", "never killed", "wasn't killed"})
+            for (auto p = low.find(ok); p != std::string::npos; p = low.find(ok)) low.replace(p, ok.size(), " ");
+        if (has(low, "killed")) return "it says \"killed\" but there were 0 deaths";
+    }
+    const Strs fw = words(c.facts), rw = words(reply);
+    auto known = [&](const std::string& w) {
+        static const std::set<std::string> common = {"i", "saved", "noted", "recorded", "stored", "added", "updated", "corrected", "fixed", "the", "a", "an",
+            "in", "also", "and", "one", "two", "both", "wow", "xp", "hp", "memory", "lesson", "lessons", "fact", "facts", "session", "world", "warcraft",
+            "forever", "alliance", "horde", "hermesvale", "melee", "champion", "biggest", "hits", "hit"};
+        if (common.count(lower(w))) return true;
+        return std::any_of(fw.begin(), fw.end(), [&](const std::string& f) { return !f.empty() && sameWord(f, w); });
+    };
+    for (const auto& m : c.omitted) {
+        const Strs mw = words(m);
+        for (std::size_t i = 0; !mw.empty() && i + mw.size() <= rw.size() + 1; ++i) {
+            std::size_t n = 0;
+            while (n + 1 < mw.size() && i + n < rw.size() && sameWord(rw[i + n], mw[n])) ++n;
+            if (n > 0 && n + 1 == mw.size()) return "it names " + m + ", which is not in the facts";
+        }
+    }
+    // Any other capitalized name of two or more words must come from the facts.
+    auto cap = [](const std::string& w) { return w.size() > 1 && std::isupper(static_cast<unsigned char>(w[0])); };
+    for (std::size_t i = 0; i < rw.size(); ++i) {
+        if (!cap(rw[i])) continue;
+        std::size_t j = i;
+        while (j < rw.size() && cap(rw[j])) ++j;
+        const bool opens = i == 0 || rw[i - 1].empty();
+        std::size_t a = i;
+        if (opens && j - i > 2 && !known(rw[a])) ++a;   // "Observed Defias Trapper ..."
+        bool odd = false;
+        std::string name;
+        for (std::size_t k = a; k < j; ++k) { odd = odd || !known(rw[k]); name += (k > a ? " " : "") + rw[k]; }
+        const bool placed = j + 1 < rw.size() && rw[j] == "in" && cap(rw[j + 1]) && known(rw[j + 1]);
+        if (odd && (j - a >= 2 || placed)) return "it names " + name + ", which is not in the facts";
+        i = j;
+    }
+    return {};
+}
+
+std::string debriefCorrection(const DebriefCheck& c, const std::string& problem) {
+    return "[HermesVale session debrief] Correction: your last debrief is wrong because " + problem + ". Use your memory tool now to patch or remove "
+           "the entries you just saved. Use only these facts, with no tactics or guesses. Then say in 1-2 sentences what is saved, "
+           "without repeating the mistake and with no PvP closing line.\n\n" + c.facts;
+}
+
+std::string stripPvpCloser(const std::string& reply) {
+    Strs parts;
+    std::size_t from = 0;
+    for (std::size_t i = 0; i < reply.size(); ++i) {
+        const char ch = reply[i];
+        if ((ch == '.' || ch == '!' || ch == '?') && (i + 1 == reply.size() || std::isspace(static_cast<unsigned char>(reply[i + 1])))) {
+            parts.push_back(reply.substr(from, i + 1 - from));
+            from = i + 1;
+        }
+    }
+    if (!trim(reply.substr(from)).empty()) parts.push_back(reply.substr(from));
+    while (parts.size() > 1) {
+        const std::string s = lower(parts.back());
+        if (!(has(s, "battleground") || has(s, "pvp") || has(s, "horde player") || has(s, "hunt horde") || has(s, "hunt the horde") ||
+              has(s, "grief") || has(s, "gank") || has(s, "queue") || has(s, "contested zone") || (has(s, "horde") && has(s, "champion")))) break;
+        parts.pop_back();
+    }
+    std::string o;
+    for (const auto& p : parts) o += p;
+    return trim(o);
 }
 
 // The markdown is also the stored state, and each row names its topic because
@@ -597,13 +767,13 @@ std::string CombatTracker::journalText() const {
         append(o, "- Leveling in " + z + " | " + to_string(perHour(r)) + " XP/hr | " + to_string(r.xp) + " xp | " + to_string(r.secs) + "s | mark " +
                   to_string(s.xp) + "/" + to_string(s.secs), 4400);
     }
-    o += "\n## Deaths per session\n";
+    o += "\n## Deaths per session (start time in UTC)\n";
     for (std::size_t i = sessions_.size() > 8 ? sessions_.size() - 8 : 0; i < sessions_.size(); ++i) {
         const auto& r = sessions_[i];
-        append(o, "- Session " + stamp(r.start) + " | " + to_string(r.deaths) + " deaths | " + to_string(r.kills) + " kills | " + to_string(r.fights) +
+        append(o, "- Session " + stamp(r.start) + " | " + to_string(r.deaths) + " deaths | " + to_string(r.kills) + " kills" + (r.group ? " (+" + to_string(r.group) + " group kills)" : "") + " | " + to_string(r.fights) +
                   " fights | level " + to_string(r.level), 5200);
     }
-    o += "\n## Mobs by zone (raw: kills/fights/secs/dealt/taken/deaths/close calls)\n";
+    o += "\n## Mobs by zone, per-fight figures from solo fights (raw: kills/fights/secs/dealt/taken/deaths/close calls)\n";
     for (const auto& [k, s] : ranked(mobs_)) {
         const auto p = split(k, "|");
         const std::string row = "- Mob | " + p[0] + " | " + p[1] + " | " + avgs(s) + " | " + to_string(s.kills) + "/" + to_string(s.fights) + "/" +
@@ -636,8 +806,10 @@ void CombatTracker::load() {
             const auto m = nums(f[4].substr(5));
             xp_[f[0].substr(12)] = {num(f[2]), num(f[3])};
             xpSeen_[f[0].substr(12)] = {m[0], m[1]};
-        } else if (starts(f[0], "Session ") && starts(f[4], "level "))
-            sessions_.push_back({unstamp(f[0].substr(8)), 0, num(f[2]), num(f[3]), num(f[1]), static_cast<int>(num(f[4].substr(6)))});
+        } else if (starts(f[0], "Session ") && starts(f[4], "level ")) {
+            const auto g = f[2].find("(+");
+            sessions_.push_back({unstamp(f[0].substr(8)), 0, num(f[2]), num(f[3]), num(f[1]), static_cast<int>(num(f[4].substr(6))), g == std::string::npos ? 0 : num(f[2].substr(g + 2))});
+        }
         else if (f[0] == "Mob") {
             const auto m = nums(f[4]);
             mobs_[key(f[1], f[2])] = {m[0], m[1], m[2], m[3], m[4], m[5], m[6]};

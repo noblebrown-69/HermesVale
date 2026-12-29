@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <iostream>
 #include <sstream>
 #include <string_view>
 
@@ -252,6 +253,7 @@ bool parseAppConfig(const std::string& text, AppConfig& out, std::string& error)
             else if (key == "persona" || key == "system" || key == "system_prompt") section->persona = value;
             else if (key == "player_name" || key == "player") section->playerName = value;
             else if (key == "header") section->header = value;
+            else if (key == "voice_rules") section->voiceRules = value;
             else if (key == "discord_user_id" || key == "user_id" || key == "bot_id") {
                 section->discordUserId = extractDiscordUserId(value);
                 if (section->discordUserId.empty()) section->discordUserId = value;
@@ -291,6 +293,8 @@ bool parseAppConfig(const std::string& text, AppConfig& out, std::string& error)
             out.activeBot = value;
         } else if (key == "player_name" || key == "player") {
             out.playerName = value;
+        } else if (key == "voice_rules") {
+            out.voiceRules = value;
         } else if (key == "header") {
             out.header = value;
         } else if (key == "wow_root") {
@@ -556,6 +560,7 @@ void finalizeConfig(AppConfig& cfg) {
     for (auto& b : cfg.bots) {
         if (b.playerName.empty()) b.playerName = cfg.playerName;
         if (b.header.empty()) b.header = cfg.header;
+        if (b.voiceRules.empty()) b.voiceRules = cfg.voiceRules;
     }
     const bool haveDemo = std::any_of(cfg.bots.begin(), cfg.bots.end(),
                                       [](const BotProfile& b) { return b.kind == BotKind::Demo; });
@@ -893,11 +898,37 @@ bool prepareDebrief(CombatTracker& t, const BotProfile& bot, bool automatic, Gam
     t.save();
     fillTracked(t, ctx);
     ctx.debrief = true;
+    ctx.debriefCheck = t.debriefCheck();
     ctx.recentCombat.clear();
     ctx.combatSummary.clear();
     ctx.snapshot.quests.clear();
     ctx.snapshotAge.clear();
     return true;
+}
+
+// The file has optional [all], [alliance] and [horde] sections; {race}, {class}
+// and {faction} are filled in from the snapshot.
+std::string voiceRules(const BotProfile& bot, const GameContext& ctx) {
+    const Snapshot& s = ctx.snapshot;
+    const std::string side = lower(s.faction);
+    if (bot.kind != BotKind::HermesLocal || ctx.debrief || !ctx.hasSnapshot || lower(bot.voiceRules) == "off" || (side != "alliance" && side != "horde")) return {};
+    std::string rules;
+    if (!bot.voiceRules.empty()) {
+        std::ifstream in(resolveJournalDir(bot.voiceRules, "", ""), std::ios::binary);   // expands ~/
+        std::string line, section = "all";
+        for (int n = 0; n < 100 && std::getline(in, line); ++n) {
+            line = trim(line);
+            if (line.empty() || line[0] == '#') continue;
+            if (line.front() == '[' && line.back() == ']') { section = lower(line.substr(1, line.size() - 2)); continue; }
+            if ((section == "all" || section == side) && rules.size() + line.size() < 1200) rules += (rules.empty() ? "" : " ") + line;
+        }
+        for (const auto& [k, v] : {std::pair<std::string, std::string>{"{race}", s.race.empty() ? s.faction : s.race}, {"{class}", s.klass}, {"{faction}", s.faction}})
+            for (auto p = rules.find(k); p != std::string::npos; p = rules.find(k, p + v.size())) rules.replace(p, k.size(), v);
+    }
+    if (rules.empty())
+        rules = "The player's character is " + std::string(side == "horde" ? "Horde" : "Alliance") + ". Address them as a member of that faction and give " +
+                (side == "horde" ? "Horde" : "Alliance") + " quests, towns and travel routes.";
+    return "Voice rules (follow them, do not mention them): " + rules + "\n";
 }
 
 std::string buildContextBlock(const GameContext& ctx) {
@@ -1150,11 +1181,15 @@ void BotWorker::run() {
                     }
                 }
             }
+            enrichedCtx += voiceRules(job.bot, job.ctx);
+            if (job.ctx.debrief) job.bot.persona.clear();   // persona closers do not belong in a debrief
             const std::string endpoint = resolveHermesEndpoint(job.bot);
+            auto send = [&](const std::string& question) {
+            reply = BotReply{job.id, false, {}};
             if (!endpoint.empty()) {
                 HttpRequest req;
                 req.url = endpoint;
-                req.body = buildRequestBody(job.bot, job.question, enrichedCtx);
+                req.body = buildRequestBody(job.bot, question, enrichedCtx);
                 req.timeoutSeconds = job.bot.timeoutSeconds;
                 req.headers.push_back({"Content-Type", "application/json"});
                 req.headers.push_back({"Accept", "application/json"});
@@ -1182,7 +1217,7 @@ void BotWorker::run() {
                 }
             } else if (!job.bot.cliPath.empty()) {
                 std::string cliOut, cliErr;
-                if (callHermesCli(job.bot, buildHermesUserPrompt(job.bot, job.question, enrichedCtx), cliOut, cliErr)) {
+                if (callHermesCli(job.bot, buildHermesUserPrompt(job.bot, question, enrichedCtx), cliOut, cliErr)) {
                     reply.ok = true;
                     reply.text = std::move(cliOut);
                 } else {
@@ -1190,6 +1225,24 @@ void BotWorker::run() {
                 }
             } else {
                 reply.text = job.bot.name + " (hermes_local) needs either endpoint or cli in config.ini.";
+            }
+            };
+            send(job.question);
+            if (job.ctx.debrief && reply.ok) {
+                reply.text = stripPvpCloser(reply.text);
+                std::string problem = debriefProblem(job.ctx.debriefCheck, reply.text);
+                if (!problem.empty()) {
+                    std::cout << "debrief: warning: " << problem << "; sending a correction" << std::endl;
+                    send(debriefCorrection(job.ctx.debriefCheck, problem));
+                    if (reply.ok) {
+                        reply.text = stripPvpCloser(reply.text);
+                        problem = debriefProblem(job.ctx.debriefCheck, reply.text);
+                    }
+                    if (!reply.ok || !problem.empty()) {
+                        std::cout << "debrief: warning: correction failed: " << (reply.ok ? problem : reply.text) << std::endl;
+                        reply = BotReply{job.id, true, "The debrief did not match this session's facts (" + problem + "). Check " + job.bot.name + "'s memory."};
+                    }
+                }
             }
         } else if (job.bot.kind == BotKind::Discord) {
             std::string enrichedCtx = matchQuestReferences(loadQuestData(job.lookupCfg), job.question) + "\n" + job.contextBlock;

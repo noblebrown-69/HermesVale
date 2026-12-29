@@ -2,7 +2,7 @@
 ## Title: HermesVale
 ## Notes: Companion addon for the HermesVale overlay. Ask a Hermes bot from the in-game panel or the HUD; answers appear over the panel or on the HUD.
 ## Author: noblebrown-69
-## Version: 0.4.0
+## Version: 0.4.1
 ## X-License: MIT
 ## SavedVariables: HermesValeDB
 

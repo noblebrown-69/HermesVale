@@ -5,7 +5,7 @@
 -- No protected calls, no targeting, no network, and no link to the overlay
 -- beyond the SavedVariables file the overlay already reads.
 
-local VERSION = "0.4.0"
+local VERSION = "0.4.1"
 local PREFIX = "|cff57c7a6HermesVale|r: "
 
 -- Must match the overlay's default show/hide hotkey (hud_hotkey in config.ini).
@@ -260,10 +260,6 @@ local function snapshot(reason)
     d.character = snapshotCharacter()
     d.zone = snapshotZone()
     d.quests = snapshotQuests()
-    if not HV.loaded and #d.quests > 0 then
-        HV.loaded, HV.atLoad = true, {}
-        for _, q in ipairs(d.quests) do if q.questID then HV.atLoad[q.questID] = true end end
-    end
     d.bags = snapshotBags()
     d.gear = snapshotGear()
     return d
@@ -790,15 +786,16 @@ end
 -- Sends a tagged question over the private per-character channel and flushes
 -- Logs/WoWChatLog.txt so the HUD picks it up. Returns (statusMsg, sentBool).
 -- Paints a tagged question into the pixel strip. Returns (statusMsg, sentBool).
--- One page of live XP and quest counts, sent just ahead of a question, since
+-- Live XP and quest counts, sent just ahead of a question, since
 -- SavedVariables only reach the HUD on /reload. Kind 7; see combat_insight.cpp.
 local lastLive
-local function field(v) return (tostring(v or ""):gsub("[|\n]", " ")) end
+local LIVE_PAGES = 3          -- each page delays the question behind it
+local function field(v, max) return (tostring(v or ""):gsub("[|\n]", " "):sub(1, max or 60)) end
 function HV.LiveStatePayload()
     local book, zone = HV.TrackXP()
     local lines, size = {}, 0
     local function add(line)
-        if size + #line + 1 > PB_PAGE_BYTES then return false end
+        if size + #line + 1 > PB_PAGE_BYTES * LIVE_PAGES then return false end
         lines[#lines + 1], size = line, size + #line + 1
         return true
     end
@@ -811,22 +808,29 @@ function HV.LiveStatePayload()
     local known = {}
     local quests = snapshotQuests()
     HV.liveSeen = HV.liveSeen or {}
-    HV.atLoad = HV.atLoad or {}
     for _, q in ipairs(quests) do
         if q.questID and q.objectives then
             local counts = {}
             for i, o in ipairs(q.objectives) do counts[i] = o.have or 0 end
             local line = table.concat({ "Q", q.questID, q.complete and 1 or 0, table.concat(counts, ",") }, "|")
-            local o = q.objectives[1]
-            if not HV.atLoad[q.questID] and o.need then  -- accepted after the last /reload
-                line = table.concat({ line, field(q.title), field(o.type), o.need, field(o.text), #q.objectives }, "|")
+            local seen = HV.liveSeen[q.questID]
+            if seen ~= line then
+                local body = line
+                if not seen then  -- the HUD's snapshot may predate this quest or its objectives
+                    local o = q.objectives[1]
+                    body = table.concat({ line, field(q.title, 50), field(o.type, 16), o.need or 0, field(o.text), #q.objectives }, "|")
+                    for i = 2, #q.objectives do
+                        o = q.objectives[i]
+                        body = body .. "\n" .. table.concat({ "O", q.questID, i, field(o.type, 16), o.need or 0, field(o.text) }, "|")
+                    end
+                end
+                known[#known + 1] = { line = line, body = body, id = q.questID, rank = q.complete and 1 or 0 }
             end
-            known[#known + 1] = { line = line, id = q.questID, fresh = HV.liveSeen[q.questID] ~= line }
         end
     end
-    table.sort(known, function(a, b) return a.id < b.id end)
+    table.sort(known, function(a, b) if a.rank ~= b.rank then return a.rank < b.rank end return a.id < b.id end)
     for _, k in ipairs(known) do
-        if k.fresh and add(k.line) then HV.liveSeen[k.id], useful, changed = k.line, true, true end
+        if add(k.body) then HV.liveSeen[k.id], useful, changed = k.line, true, true end
     end
     if not useful or (head == lastLive and not changed) then return nil end
     lastLive = head

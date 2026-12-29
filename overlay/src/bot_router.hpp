@@ -44,6 +44,7 @@ struct BotProfile {
     std::string persona;       // system prompt for this bot (persona = ... in config.ini)
     std::string playerName;    // optional name of the human player, used in the HermesVale header
     std::string header;        // optional verbatim header line; overrides the generated one
+    std::string voiceRules;    // optional file of per-faction reply rules; "off" disables them
     std::string discordUserId;    // Discord bot user ID (digits) for kind = discord
     std::string discordMention;   // optional explicit mention (<@ID> or <@&ROLE_ID>)
     std::string discordChannelId; // optional per-bot channel override
@@ -54,6 +55,7 @@ struct AppConfig {
     std::string activeBot;     // id
     std::string playerName;    // global player_name, copied to bots that don't set their own
     std::string header;        // global header, copied to bots that don't set their own
+    std::string voiceRules;
     float opacity = 0.90f;
     float textBrightness = 1.0f;
     std::string wowRoot;
@@ -113,6 +115,7 @@ struct GameContext {
     std::vector<CombatEvent> recentCombat;    // oldest first
     bool tracked = false;                     // the fields below come from a CombatTracker
     bool debrief = false;                     // learning turn: skip lookups
+    DebriefCheck debriefCheck;
     std::string combatSummary, journalRef;
     std::vector<Insight> insights;
 };
@@ -136,6 +139,9 @@ std::string matchQuestReferences(const std::vector<QuestEntry>& data, const std:
 // Reads the installed addon's QuestData.lua, falling back to a packaged or
 // repository copy found beside the executable or in the current directory.
 std::vector<QuestEntry> loadQuestData(const LookupConfig& lookupCfg);
+
+// Reply rules for the snapshot's faction, attached to every local Hermes question.
+std::string voiceRules(const BotProfile& bot, const GameContext& ctx);
 
 // Compact, structured context block attached to every question.
 std::string buildContextBlock(const GameContext& ctx);

@@ -29,19 +29,25 @@ struct Fight {
     Hit lastHit;
     int lowPct = -1, mobLevel = 0;
     bool died = false;
+    bool shared = false;             // a group member landed kills alongside
     std::string zone;
     std::string target() const;
 };
 
 struct Mishap { long long at = 0; std::string mob, zone, cause; bool died = true; };
 struct MobStats { long long kills = 0, fights = 0, secs = 0, dealt = 0, taken = 0, deaths = 0, close = 0; };
-struct SessionRow { long long start = 0, end = 0, kills = 0, fights = 0, deaths = 0; int level = 0; };
+struct SessionRow { long long start = 0, end = 0, kills = 0, fights = 0, deaths = 0; int level = 0; long long group = 0; };
+// What a debrief told the bot, kept to check its reply after the session ends.
+struct DebriefCheck { std::string facts; long long deaths = 0; std::vector<std::string> omitted; };
 struct Insight { bool death = false; std::string title, detail, ask; };
 
 std::string objectiveLabel(const Objective& o);   // "Defias Trapper"
 std::string questProgress(const Quest& q);        // "6/15 Defias Trapper, 2/5 Red Linen Goods"
 std::string turnInHint(const Quest& q, const std::vector<QuestEntry>& data);  // only from data, never guessed
 std::string journalFileName(const std::string& character);
+std::string debriefProblem(const DebriefCheck& c, const std::string& reply);  // "" when the reply fits the facts
+std::string debriefCorrection(const DebriefCheck& c, const std::string& problem);
+std::string stripPvpCloser(const std::string& reply);
 // "" picks <hermes profile>/knowledge/live when that knowledge base exists,
 // else a per-user data folder. "off" disables the journal.
 std::filesystem::path resolveJournalDir(const std::string& configured, const std::string& profile, const std::string& keyFile);
@@ -61,6 +67,7 @@ public:
     const Snapshot& view() const { return view_; }
     std::string summary() const;
     std::string debriefPrompt() const;
+    DebriefCheck debriefCheck() const;
     bool worthDebrief(bool automatic) const;
     // A finished session's lines are not replayed after a restart.
     void setDebriefed(bool on) { if ((debriefed_ = on) && session_.end > debriefMark_) { debriefMark_ = session_.end; dirty_ = true; } }
@@ -82,6 +89,7 @@ private:
     void load();
     void resetSession();
     std::string zone() const;
+    std::string debriefFacts(std::set<std::string>& listed) const;
 
     std::filesystem::path dir_;
     std::vector<QuestEntry> data_;
@@ -89,6 +97,7 @@ private:
     bool live_ = true, debriefed_ = false, dirty_ = false;
     Snapshot base_, view_;
     std::string me_, logZone_;
+    std::map<long long, std::vector<std::string>> liveCounts_;
     std::map<long long, long long> settled_;            // quest -> time of live counts
     std::deque<std::pair<std::string, long long>> recentKills_;
 
@@ -99,6 +108,9 @@ private:
     std::deque<std::string> credited_;
     std::set<std::string> engaged_, doneBefore_, warned_;
     std::vector<Mishap> mishaps_;
+    std::vector<Hit> topHits_;                          // biggest hit per mob and spell this session
+    std::set<std::string> groupMobs_;
+    long long allyKill_ = 0;                            // last killing blow by a group member
     std::map<std::string, MobStats> sessionMobs_;       // "mob|zone"
     std::map<std::string, XpRow> sessionXp_;
     std::vector<Insight> insights_;

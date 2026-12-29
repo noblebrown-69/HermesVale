@@ -5,3 +5,9 @@
 2. Output stays bounded: summary 600 characters, journal 8 KB, debrief 2600 characters (`--self-test`).
 3. The automatic debrief fires at most once per session, and a real Hermes bot answers it with a successful memory tool call that changes MEMORY.md.
 4. Idle HUD CPU and memory stay close to v0.3.2 on the same display and data.
+
+## v0.4.1 live-session fixes
+1. Kills landed only by group members never count as the player's or enter per-fight stats (`--self-test`, recorded sample).
+2. A debrief reply that invents a death or a mob triggers one correction (`--self-test`).
+3. Objectives for quests the snapshot lists without them arrive over the pixel bridge (`--self-test`, addon harness).
+4. Every local Hermes question carries the voice rules for the snapshot's faction (`--self-test`).

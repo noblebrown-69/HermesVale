@@ -72,10 +72,11 @@ live state (7) ┘   (overlay/src/combat_insight)   ├─> insights ───�
 ```
 
 - **Decoding.** `decodeCombatEvent` locates the advanced block by its GUID and float coordinates, so one path reads the classic layout and the WoW Forever v22 layout. The player is the unit flagged AFFILIATION_MINE. `SWING_DAMAGE_LANDED` contributes health only, so swings are not counted twice.
+- **Kills.** A death is credited when the player or their pet landed the killing blow or damaged the mob. Other `PARTY_KILL`s by group members are group kills: a separate count that advances quests but adds no mob rows. Fights shared with a group are left out of per-fight averages.
 - **Sessions.** Fights end after a 12 s gap in log time. On startup the tracker replays up to four hours if WoW is running. A session ends when WoW exits under `--watch-wow` or after `debrief_idle_minutes`.
-- **Quests.** Addon counts are authoritative; logged kills only fill the time since them. Objectives are matched on the exact mob name. Because SavedVariables flush only on reload or logout, the addon sends one page (type 7) of XP and changed counts before a question and after opening the panel. The combat log has no XP, so the addon keeps a cumulative per-zone ledger and the tracker journals its growth.
+- **Quests.** Addon counts are authoritative; logged kills only fill the time since them. Objectives are matched on the exact mob name. Because SavedVariables flush only on reload or logout, the addon sends one page (type 7) of XP and changed counts before a question and after opening the panel. The first time a quest is sent in a session its objective text goes along, in up to three pages, and the tracker creates objectives the snapshot lacks. The combat log has no XP, so the addon keeps a cumulative per-zone ledger and the tracker journals its growth.
 - **Journal.** The Markdown is itself the stored state, one self-describing fact per line so line-based search works. A bookmark prevents double counting on replay. Writes go through a temporary file and a rename.
-- **Debrief.** For `hermes_local` bots only, at most once per session, with lookups skipped. The journal records how far it has debriefed, so a restart does not repeat it.
+- **Debrief.** For `hermes_local` bots only, at most once per session, with lookups skipped. The journal records how far it has debriefed, so a restart does not repeat it. `BotWorker` checks the reply against the facts captured when the debrief was built and sends at most one correction. The persona and voice rules are omitted for debriefs.
 
 ## 3. Companion Lua addon
 

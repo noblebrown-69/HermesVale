@@ -622,10 +622,21 @@ SlashCmdList.HERMESVALE("debrief")
 tick(0.01)
 local live = decodeStrip()
 check(live and live.kind == 7 and live.payload:find("Q|871|0|5", 1, true), "live state: frame precedes an in-game question")
+check(live and live.payload:find("Q|871|0|5|Disrupt the Attacks|monster|8|Razormane Thornweaver slain: 5/8|1", 1, true), "live state: quests known at load carry their objective text")
 check(not HV.SendLiveState(), "live state: unchanged state is not resent")
 local asked
 for _ = 1, 6 do tick(0.5) local f = decodeStrip() if f and f.kind == 1 then asked = f.payload:sub(9) end end
 check(asked == "/debrief", "debrief: /hv debrief is forwarded to the HUD")
+for _ = 1, 40 do tick(0.5) end
+C_QuestLog.GetNumQuestLogEntries = function() return 6 end
+C_QuestLog.GetInfo = function(i) return { title = "A Fairly Long Quest Title " .. i, questID = 900 + i, level = 12 } end
+C_QuestLog.GetQuestObjectives = function() return {
+    { text = "2/8 Razormane Thornweaver slain", type = "monster", numFulfilled = 2, numRequired = 8 },
+    { text = "1/4 Razormane Hunter slain", type = "monster", numFulfilled = 1, numRequired = 4 } } end
+local many = HV.LiveStatePayload() or ""
+check(many:find("O|901|2|monster|4|1/4 Razormane Hunter slain", 1, true) and #many <= 540, "live state: every objective is described within three pages")
+local rest = HV.LiveStatePayload() or ""
+check(rest:find("Q|906|", 1, true) and not rest:find("Q|901|", 1, true), "live state: quests that did not fit follow next time")
 function UnitXP() return "<secret>" end
 check(HV.TrackXP() == nil, "xp: secret values are ignored")
 issecretvalue = nil
