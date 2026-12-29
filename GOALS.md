@@ -11,3 +11,9 @@
 2. A debrief reply that invents a death or a mob triggers one correction (`--self-test`).
 3. Objectives for quests the snapshot lists without them arrive over the pixel bridge (`--self-test`, addon harness).
 4. Every local Hermes question carries the voice rules for the snapshot's faction (`--self-test`).
+
+## v0.5.0 live reviewer
+1. The reviewer is off by default, and every finished answer, debrief and debrief retry is posted once without blocking the HUD (`--self-test`, mock Discord run).
+2. No post exceeds 2000 characters and only the reviewer is pinged, on the first part (`--self-test`).
+3. Only the configured reviewer's reply is accepted; at most 3 notes of 300 characters reach the next question, once (`--self-test`).
+4. Nothing is polled while no review is pending, and idle CPU and memory stay close to v0.4.1 (`--self-test`, measured on one display).

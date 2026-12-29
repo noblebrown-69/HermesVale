@@ -1697,6 +1697,16 @@ int selfTest(const std::string& wowRoot, const std::string& configPath, const fs
         std::error_code ec; fs::remove_all(dir.parent_path().parent_path(), ec);
     }
 
+    {
+        hv::AppConfig mc;
+        std::string err;
+        const bool off = !mc.monitor.enabled && mc.monitor.includeContext && mc.monitor.injectNotes;
+        check(off && hv::parseAppConfig("[monitor]\nenabled = true\ndiscord_token_file = /t\nchannel_id = 1\nreviewer_user_id = 2\nreviewer_name = Sage\ninclude_context = false\ninject_notes = false\n[discord]\nchannel_id = 3\n", mc, err) &&
+              mc.warnings.empty() && mc.monitor.enabled && mc.monitor.tokenFile == "/t" && mc.monitor.channelId == "1" && mc.monitor.reviewerId == "2" &&
+              mc.monitor.reviewerName == "Sage" && !mc.monitor.includeContext && !mc.monitor.injectNotes && mc.discord.channelId == "3", "monitor: [monitor] config section");
+        hv::monitorSelfTest(check);
+    }
+
     std::cout << (checks - failures) << "/" << checks << " checks passed\n";
     std::cout << (failures ? "self-test FAILED" : "self-test PASSED") << "\n";
     return failures ? 1 : 0;

@@ -363,6 +363,9 @@ struct ChatEntry {
     std::string askPrompt;
     double pendingSince = 0.0;
     bool fromGame = false;
+    Verdict verdict = Verdict::None;
+    std::string correction{};
+    bool dockCorrection = false;
 };
 
 // ---- App state -------------------------------------------------------------------
@@ -386,6 +389,8 @@ struct App {
     bool gameQuestionSeen = false;
     bool showForGameQuestion = false;
 
+    std::unique_ptr<Monitor> monitor;   // outlives the worker
+    std::string endNotice;
     std::unique_ptr<BotWorker> worker;
     std::vector<ChatEntry> chat;
     char input[1024] = "";
@@ -756,6 +761,24 @@ void collectReplies(App& app) {
                 }
             }
         }
+    }
+    if (!app.monitor) return;
+    if (!app.endNotice.empty() && !app.worker->busy()) { app.monitor->notice(app.endNotice); app.endNotice.clear(); }
+    std::vector<Review> reviews;
+    app.monitor->collect(reviews);
+    for (const auto& r : reviews) {
+        const auto latest = std::find_if(app.chat.rbegin(), app.chat.rend(), [](const ChatEntry& e) { return e.fromGame; });
+        for (auto& e : app.chat) {
+            if (e.requestId != r.requestId || e.who != ChatEntry::Who::Bot) continue;
+            e.verdict = r.verdict;
+            e.correction = r.correction.empty() ? std::string() : app.monitor->reviewerName() + ": " + r.correction;
+            e.dockCorrection = !e.correction.empty() && latest != app.chat.rend() && &*latest == &e;
+            if (&e == &app.chat.back()) app.scrollToBottom = true;
+            if (e.dockCorrection) app.dockScrollToBottom = true;
+            std::cout << "monitor: [HV#" << r.tag << "] shown in HUD history" << (e.dockCorrection ? " and docked box" : "") << std::endl;
+            break;
+        }
+        if (!r.requestId) std::cout << "monitor: [HV#" << r.tag << "] not shown: the HUD replaced that debrief reply" << std::endl;
     }
 }
 
@@ -1284,6 +1307,33 @@ void drawBubble(const ChatEntry& e, int idx, float maxWidth, double nowSeconds, 
     (void)lineH;
 }
 
+ImVec4 verdictColor(Verdict v) {
+    return v == Verdict::Wrong ? rgb(0xe8, 0x5d, 0x55) : v == Verdict::Minor ? rgb(0xf0, 0xb0, 0x40) : kGreen;
+}
+
+// Small reviewer badge beside the speaker: a quiet check, or MINOR / WRONG.
+void drawVerdict(Verdict v) {
+    if (v == Verdict::None) return;
+    ImGui::SameLine(0, 10);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    const float h = ImGui::GetTextLineHeight();
+    const ImVec4 c = verdictColor(v);
+    if (v == Verdict::Ok) {
+        const ImVec2 pts[] = {{p.x + 1, p.y + h * 0.52f}, {p.x + h * 0.25f + 1, p.y + h * 0.75f}, {p.x + h * 0.7f, p.y + h * 0.28f}};
+        dl->AddPolyline(pts, 3, col(c, 0.6f), 0, 1.6f);
+        ImGui::Dummy(ImVec2(h * 0.8f, h));
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Reviewed: OK");
+        return;
+    }
+    const char* t = verdictName(v);
+    const float w = ImGui::CalcTextSize(t).x + 12;
+    dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), col(c, 0.18f), 4.0f);
+    dl->AddRect(p, ImVec2(p.x + w, p.y + h), col(c, 0.8f), 4.0f);
+    dl->AddText(ImVec2(p.x + 6, p.y), col(c), t);
+    ImGui::Dummy(ImVec2(w, h));
+}
+
 void drawChat(App& app, float bottomReserve, double nowSeconds) {
     const float ww = ImGui::GetWindowWidth();
     const float availH = ImGui::GetWindowHeight() - ImGui::GetCursorPosY() - bottomReserve;
@@ -1307,7 +1357,17 @@ void drawChat(App& app, float bottomReserve, double nowSeconds) {
         if (user) ImGui::SetCursorPosX(ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - labelW - 6);
         else ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 6);
         ImGui::TextColored(user ? kMuted : kGold, "%s", e.speaker.c_str());
+        drawVerdict(e.verdict);
         drawBubble(e, static_cast<int>(i), maxWidth, nowSeconds, app.copiedUntil);
+        if (!e.correction.empty()) {
+            const float x0 = ImGui::GetCursorPosX();
+            ImGui::SetCursorPosX(x0 + 12);
+            ImGui::PushTextWrapPos(x0 + maxWidth - 12);
+            ImGui::TextColored(verdictColor(e.verdict), "%s", e.correction.c_str());
+            ImGui::PopTextWrapPos();
+            const ImVec2 a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax();
+            ImGui::GetWindowDrawList()->AddLine(ImVec2(a.x - 7, a.y), ImVec2(a.x - 7, b.y), col(verdictColor(e.verdict)), 2.0f);
+        }
         ImGui::Dummy(ImVec2(0, 4));
     }
     if (nowSeconds < app.copiedUntil) {
@@ -1467,6 +1527,7 @@ void drawDockFrame(App& app, ImFont* bold, double nowSeconds) {
                                        ? ImVec4(0.95f, 0.55f, 0.45f, 0.95f)
                                        : ImVec4(0.95f, 0.93f, 0.89f, 0.98f);
             ImGui::TextColored(colText, "%s", e.text.c_str());
+            if (e.dockCorrection) ImGui::TextColored(verdictColor(e.verdict), "%s", e.correction.c_str());
             ImGui::Spacing();
         }
     }
@@ -1762,6 +1823,8 @@ int runHud(const HudOptions& opts) {
         }
         std::cout << "hud: " << (show ? "shown" : "hidden") << std::endl;
     };
+    if (!opts.demoState) app.monitor.reset(Monitor::start(app.config.monitor));
+    app.worker->setMonitor(app.monitor.get());
     double lastWowCheck = -10.0;
     bool wowSeen = false;
     if (opts.watchWow) {
@@ -1771,6 +1834,7 @@ int runHud(const HudOptions& opts) {
         std::cout << "watch-wow: waiting" << (app.wowRunning ? " (WoW is running; HUD hidden until " + hotkey.display + ")"
                                                              : " for WoW to start")
                   << std::endl;
+        if (app.monitor && app.wowRunning) app.monitor->notice(app.bot().name + " session started");
     }
 
     const auto startTime = Clock::now();
@@ -1816,11 +1880,13 @@ int runHud(const HudOptions& opts) {
                 app.wowRunning = now;
                 if (now) {
                     wowSeen = true;
+                    if (app.monitor) app.monitor->notice(app.bot().name + " session started");
                     std::cout << "watch-wow: WoW started; HUD stays hidden until " << hotkey.display << std::endl;
                 } else {
                     std::cout << "watch-wow: WoW exited; hiding HUD" << std::endl;
                     refreshSources(app, false, elapsed);
                     finishSession(app);
+                    if (app.monitor) app.endNotice = app.bot().name + " session ended";   // after the debrief
                     setVisible(false);
                 }
             }
@@ -1933,6 +1999,7 @@ int runHud(const HudOptions& opts) {
     toggleServer.stop();
     app.tracker.save();
     app.worker.reset();
+    app.monitor.reset();
     if (app.dockImGui) {
         SDL_GL_MakeCurrent(app.dockWindow, gl);
         ImGui::SetCurrentContext(app.dockImGui);

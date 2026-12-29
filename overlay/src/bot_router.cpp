@@ -183,7 +183,7 @@ bool parseAppConfig(const std::string& text, AppConfig& out, std::string& error)
     std::string line;
     int lineno = 0;
     BotProfile* section = nullptr;
-    bool inDiscordSection = false;
+    bool inDiscordSection = false, inMonitor = false;
     while (std::getline(in, line)) {
         ++lineno;
         std::string t = trim(line);
@@ -195,7 +195,9 @@ bool parseAppConfig(const std::string& text, AppConfig& out, std::string& error)
             const std::string name = trim(t.substr(1, t.size() - 2));
             section = nullptr;
             inDiscordSection = false;
-            if (name == "discord") {
+            inMonitor = name == "monitor";
+            if (inMonitor) {
+            } else if (name == "discord") {
                 inDiscordSection = true;
             } else if (name.rfind("bot.", 0) == 0 && name.size() > 4) {
                 const std::string id = name.substr(4);
@@ -264,6 +266,20 @@ bool parseAppConfig(const std::string& text, AppConfig& out, std::string& error)
             }
             else if (key == "channel_id" || key == "discord_channel_id") section->discordChannelId = value;
             else out.warnings.push_back(where + "unknown bot key '" + key + "' ignored");
+            continue;
+        }
+
+        if (inMonitor) {
+            MonitorConfig& m = out.monitor;
+            if (key == "enabled") m.enabled = parseBool(value, false);
+            else if (key == "discord_token_file") m.tokenFile = value.rfind("~/", 0) == 0 ? resolveJournalDir(value, "", "").string() : value;
+            else if (key == "channel_id") m.channelId = value;
+            else if (key == "reviewer_user_id") m.reviewerId = value;
+            else if (key == "reviewer_name") m.reviewerName = value;
+            else if (key == "include_context") m.includeContext = parseBool(value, true);
+            else if (key == "inject_notes") m.injectNotes = parseBool(value, true);
+            else if (key == "api_base") m.apiBase = value;
+            else out.warnings.push_back(where + "unknown [monitor] key '" + key + "' ignored");
             continue;
         }
 
@@ -1143,6 +1159,7 @@ bool BotWorker::busy() const {
 void BotWorker::run() {
     for (;;) {
         Job job;
+        Monitor* mon;
         {
             std::unique_lock<std::mutex> lk(mu_);
             cv_.wait(lk, [&] { return stop_ || !jobs_.empty(); });
@@ -1150,10 +1167,32 @@ void BotWorker::run() {
             job = std::move(jobs_.front());
             jobs_.pop_front();
             working_ = true;
+            mon = monitor_;
         }
 
         BotReply reply;
         reply.id = job.id;
+
+        auto epoch = [] { return std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count(); };
+        const double started = epoch();
+        auto notes = [&] { return mon && !job.ctx.debrief ? mon->takeNotes(job.bot.id) : std::string(); };
+        Exchange held;   // a debrief waits here until we know whether a retry supersedes it
+        auto mirror = [&](const char* kind, const std::string& q, const std::string& ctx, double from, HttpRequest tools = {}) {
+            if (!mon || !reply.ok) return;
+            const Snapshot& s = job.ctx.snapshot;
+            auto or_ = [](const std::string& v) { return v.empty() ? std::string("?") : v; };
+            Exchange x;
+            x.requestId = job.id; x.botId = job.bot.id; x.botName = job.bot.name; x.kind = kind;
+            x.character = job.ctx.hasSnapshot && s.valid
+                ? or_(s.name) + " (" + or_(s.race) + " " + or_(s.klass) + ", " + or_(s.faction) + ", L" + std::to_string(s.level) + ", " +
+                  or_(s.zone.empty() ? job.ctx.logZone : s.zone) + ")"
+                : "unknown character";
+            x.question = q; x.answer = reply.text; x.context = ctx;
+            x.from = from; x.to = epoch();
+            x.latencyMs = static_cast<int>((x.to - from) * 1000.0);
+            x.toolsRequest = std::move(tools);
+            if (job.ctx.debrief) held = std::move(x); else mon->post(std::move(x));
+        };
 
         std::string slashReply;
         bool slashOk = false;
@@ -1181,11 +1220,13 @@ void BotWorker::run() {
                     }
                 }
             }
-            enrichedCtx += voiceRules(job.bot, job.ctx);
+            enrichedCtx = notes() + enrichedCtx + voiceRules(job.bot, job.ctx);
             if (job.ctx.debrief) job.bot.persona.clear();   // persona closers do not belong in a debrief
             const std::string endpoint = resolveHermesEndpoint(job.bot);
-            auto send = [&](const std::string& question) {
+            auto send = [&](const std::string& question, const char* kind) {
             reply = BotReply{job.id, false, {}};
+            const double from = epoch();
+            HttpRequest tools;
             if (!endpoint.empty()) {
                 HttpRequest req;
                 req.url = endpoint;
@@ -1201,6 +1242,13 @@ void BotWorker::run() {
                 }
                 if (!job.bot.sessionId.empty()) {
                     req.headers.push_back({"X-Hermes-Session-Id", job.bot.sessionId});
+                }
+                const std::string tail = "/v1/chat/completions";
+                if (mon && !job.bot.sessionId.empty() && endpoint.size() > tail.size() && endpoint.compare(endpoint.size() - tail.size(), tail.size(), tail) == 0) {
+                    tools.method = "GET";
+                    tools.timeoutSeconds = 5;
+                    tools.url = endpoint.substr(0, endpoint.size() - tail.size()) + "/api/sessions/" + job.bot.sessionId + "/messages?limit=40&order=latest";
+                    tools.headers = req.headers;
                 }
                 const HttpResponse res = httpRequest(req);
                 if (!res.ok) {
@@ -1226,24 +1274,28 @@ void BotWorker::run() {
             } else {
                 reply.text = job.bot.name + " (hermes_local) needs either endpoint or cli in config.ini.";
             }
+            mirror(kind, question, enrichedCtx, from, std::move(tools));
             };
-            send(job.question);
+            send(job.question, job.ctx.debrief ? "debrief" : "answer");
             if (job.ctx.debrief && reply.ok) {
                 reply.text = stripPvpCloser(reply.text);
                 std::string problem = debriefProblem(job.ctx.debriefCheck, reply.text);
                 if (!problem.empty()) {
                     std::cout << "debrief: warning: " << problem << "; sending a correction" << std::endl;
-                    send(debriefCorrection(job.ctx.debriefCheck, problem));
+                    if (mon) { held.requestId = 0; mon->post(std::move(held)); held = {}; }   // the HUD shows the retry
+                    send(debriefCorrection(job.ctx.debriefCheck, problem), "retry");
                     if (reply.ok) {
                         reply.text = stripPvpCloser(reply.text);
                         problem = debriefProblem(job.ctx.debriefCheck, reply.text);
                     }
                     if (!reply.ok || !problem.empty()) {
+                        held.requestId = 0;
                         std::cout << "debrief: warning: correction failed: " << (reply.ok ? problem : reply.text) << std::endl;
                         reply = BotReply{job.id, true, "The debrief did not match this session's facts (" + problem + "). Check " + job.bot.name + "'s memory."};
                     }
                 }
             }
+            if (mon && !held.kind.empty() && !held.botName.empty()) mon->post(std::move(held));
         } else if (job.bot.kind == BotKind::Discord) {
             std::string enrichedCtx = matchQuestReferences(loadQuestData(job.lookupCfg), job.question) + "\n" + job.contextBlock;
             if (job.lookupCfg.autoWowhead) {
@@ -1261,12 +1313,15 @@ void BotWorker::run() {
                     }
                 }
             }
+            if (mon && extractDiscordUserId(job.bot.discordUserId) == extractDiscordUserId(mon->reviewerId())) mon = nullptr;   // do not have the reviewer review itself
+            enrichedCtx = notes() + enrichedCtx;
             const DiscordAskResult dr = askDiscordBot(
                 job.discordCfg, job.bot.discordChannelId, job.bot.discordUserId,
                 job.bot.discordMention, job.bot.name, job.question, enrichedCtx,
                 job.bot.timeoutSeconds);
             reply.ok = dr.ok;
             reply.text = dr.text;
+            mirror("answer", job.question, enrichedCtx, started);
         } else if (job.bot.url.empty()) {
             reply.text = job.bot.name + " has no url in config.ini.";
         } else {
@@ -1288,6 +1343,7 @@ void BotWorker::run() {
                 }
             }
 
+            enrichedCtx = notes() + enrichedCtx;
             HttpRequest req;
             req.url = job.bot.url;
             req.body = buildRequestBody(job.bot, job.question, enrichedCtx);
@@ -1320,6 +1376,7 @@ void BotWorker::run() {
                 if (!reply.ok) reply.text = job.bot.name + " sent an empty or unrecognized reply.";
             }
             }
+            mirror("answer", job.question, enrichedCtx, started);
         }
 
         {

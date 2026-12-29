@@ -112,4 +112,11 @@ DiscordAskResult askDiscordBot(
     HttpTransport transport = nullptr,
     std::function<void(int)> sleepMsFn = nullptr);
 
+// Shared with the live reviewer (monitor.cpp).
+std::string discordJsonEscape(const std::string& s);
+std::string discordError(const HttpResponse& res);
+// Tool calls made between two epoch times in a Hermes session transcript
+// (GET /api/sessions/<id>/messages). "unknown" when no turn is found there.
+std::string parseSessionTools(const std::string& jsonBody, double from, double to);
+
 }  // namespace hv

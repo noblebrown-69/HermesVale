@@ -21,6 +21,7 @@
 #include "combat_insight.hpp"
 #include "combat_log.hpp"
 #include "discord_client.hpp"
+#include "monitor.hpp"
 #include "saved_vars.hpp"
 
 namespace hv {
@@ -74,6 +75,7 @@ struct AppConfig {
     bool debrief = true;          // automatic end-of-session debrief for a local Hermes bot
     int debriefIdleMinutes = 20;
     DiscordConfig discord;
+    MonitorConfig monitor;
     std::vector<std::string> warnings;
 };
 
@@ -186,6 +188,9 @@ public:
 
     bool busy() const;
 
+    // Mirrors finished exchanges to a live reviewer. Set before asking.
+    void setMonitor(Monitor* m) { std::lock_guard<std::mutex> lk(mu_); monitor_ = m; }
+
 private:
     struct Job {
         std::uint64_t id;
@@ -206,6 +211,7 @@ private:
     bool stop_ = false;
     bool working_ = false;
     std::uint64_t nextId_ = 1;
+    Monitor* monitor_ = nullptr;
 };
 
 }  // namespace hv

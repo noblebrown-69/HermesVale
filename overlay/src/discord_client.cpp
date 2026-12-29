@@ -490,7 +490,7 @@ DiscordReplyMatch matchDiscordReply(const std::vector<DiscordMessage>& messages,
                     result.text = cleaned;
                     return true;
                 }
-            } else {
+            } else if (lower(cleaned).find("verdict:") == std::string::npos) {   // live-reviewer replies are not answers
                 result.matched = true;
                 result.messageId = m.id;
                 result.text = cleaned;
@@ -503,6 +503,57 @@ DiscordReplyMatch matchDiscordReply(const std::vector<DiscordMessage>& messages,
     if (scan(true)) return result;
     scan(false);
     return result;
+}
+
+std::string discordJsonEscape(const std::string& s) { return jsonEscape(s); }
+std::string discordError(const HttpResponse& res) { return res.ok ? buildDiscordError(res) : res.error; }
+
+std::string parseSessionTools(const std::string& jsonBody, double from, double to) {
+    JsonParser p{jsonBody};
+    JsonVal root;
+    if (!p.parseValue(root)) return "unknown";
+    const JsonVal* data = root.get("data");
+    if (!data || data->type != JsonVal::Type::Array) return "unknown";
+    auto num = [](const JsonVal& v, const char* k) { const JsonVal* n = v.get(k); return n && n->type == JsonVal::Type::Number ? n->num : 0.0; };
+    std::vector<const JsonVal*> rows;
+    for (const auto& m : data->arr) {
+        const double t = num(m, "timestamp");
+        if (t >= from && t <= to) rows.push_back(&m);
+    }
+    std::stable_sort(rows.begin(), rows.end(), [&](const JsonVal* a, const JsonVal* b) { return num(*a, "id") < num(*b, "id"); });
+    bool turn = false;
+    std::vector<std::pair<std::string, int>> tools;
+    for (const JsonVal* m : rows) {
+        if (m->strField("role") == "user") turn = true;
+        const JsonVal* calls = m->get("tool_calls");
+        if (!turn || !calls) continue;
+        JsonVal decoded;
+        if (calls->type == JsonVal::Type::String) {
+            JsonParser q{calls->str};
+            if (!q.parseValue(decoded)) continue;
+            calls = &decoded;
+        }
+        for (const auto& c : calls->arr) {
+            const JsonVal* fn = c.get("function");
+            std::string name = fn ? fn->strField("name") : std::string();
+            if (name.empty()) continue;
+            if (name == "terminal") {   // name the script a shell call ran
+                const std::string args = fn->strField("arguments");
+                const auto dir = args.find("scripts/");
+                if (dir != std::string::npos) {
+                    const auto a = dir + 8, b = args.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-", a);
+                    const std::string script = args.substr(a, b == std::string::npos ? b : b - a);
+                    if (!script.empty()) name += "(" + script + ")";
+                }
+            }
+            auto it = std::find_if(tools.begin(), tools.end(), [&](const auto& t) { return t.first == name; });
+            if (it == tools.end()) tools.push_back({name, 1}); else ++it->second;
+        }
+    }
+    if (!turn) return "unknown";
+    std::string list;
+    for (const auto& [n, k] : tools) list += (list.empty() ? "" : ", ") + n + (k > 1 ? " x" + std::to_string(k) : "");
+    return list.empty() ? "none" : list;
 }
 
 DiscordAskResult askDiscordBot(

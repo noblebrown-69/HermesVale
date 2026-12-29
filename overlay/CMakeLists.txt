@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(hermesvale VERSION 0.4.1 LANGUAGES CXX)
+project(hermesvale VERSION 0.5.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -70,6 +70,7 @@ add_executable(hermesvale
     src/answers_writer.cpp
     src/bot_router.cpp
     src/discord_client.cpp
+    src/monitor.cpp
     src/http_client.cpp
     src/wow_paths.cpp
     src/wow_lookup.cpp
