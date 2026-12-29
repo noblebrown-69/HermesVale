@@ -58,6 +58,9 @@ struct AppConfig {
     std::string armoryUrl;
     std::string warcraftlogsUrl;
     std::string hudHotkey;     // show/hide hotkey, default Ctrl+Shift+H
+    bool dockEnabled = true;   // docked click-through answer box over the in-game panel
+    int dockOffsetX = 0;       // pixel nudge for docked answer box
+    int dockOffsetY = 0;
     DiscordConfig discord;
     std::vector<std::string> warnings;
 };

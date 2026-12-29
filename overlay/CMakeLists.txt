@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(hermesvale VERSION 0.1.1 LANGUAGES CXX)
+project(hermesvale VERSION 0.2.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -66,6 +66,7 @@ add_executable(hermesvale
     src/saved_vars.cpp
     src/combat_log.cpp
     src/chat_bridge.cpp
+    src/answers_writer.cpp
     src/bot_router.cpp
     src/discord_client.cpp
     src/http_client.cpp
@@ -73,7 +74,8 @@ add_executable(hermesvale
     src/wow_lookup.cpp
     src/watcher.cpp
     src/hotkey.cpp
-    src/wow_process.cpp)
+    src/wow_process.cpp
+    src/dock.cpp)
 target_compile_definitions(hermesvale PRIVATE HV_VERSION="${PROJECT_VERSION}")
 target_link_libraries(hermesvale PRIVATE hv_imgui OpenGL::GL)
 

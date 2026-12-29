@@ -42,7 +42,9 @@
 #include "bot_router.hpp"
 #include "discord_client.hpp"
 #include "combat_log.hpp"
+#include "answers_writer.hpp"
 #include "chat_bridge.hpp"
+#include "dock.hpp"
 #include "hud.hpp"
 #include "saved_vars.hpp"
 #include "watcher.hpp"
@@ -175,6 +177,8 @@ bool installAddon(const std::string& wowRoot, const fs::path& exeDir, bool force
     (void)tocSrc;
     (void)luaSrc;
     for (const auto& f : addonFiles) {
+        // Preserve existing Answers.lua on --force so stored answers survive upgrades.
+        if (f.filename() == "Answers.lua" && fs::exists(destDir / "Answers.lua", ec)) continue;
         fs::copy_file(f, destDir / f.filename(), opts, ec);
         if (ec) {
             message = "Failed to copy " + f.filename().string() + ": " + ec.message();
@@ -1262,6 +1266,92 @@ int selfTest(const std::string& wowRoot, const std::string& configPath, const fs
         check(parsed && only.bots.size() == 2 && only.activeBot == "guide" &&
                   only.bots[0].id == "guide" && only.bots[1].kind == hv::BotKind::Demo,
               "config: builtin_bots = false keeps only configured bots and Demo / Offline");
+    }
+
+
+    // v0.2.0: AnswersStore + [HV:...] chat bridge + docked mode geometry & control markers.
+    {
+        const fs::path tmpDir = fs::temp_directory_path() / "hv-answers-test";
+        std::error_code ec;
+        fs::remove_all(tmpDir, ec);
+        fs::create_directories(tmpDir, ec);
+        const fs::path ansFile = tmpDir / "Answers.lua";
+        hv::AnswersStore store;
+        for (int i = 1; i <= 25; ++i) {
+            char tagBuf[16];
+            std::snprintf(tagBuf, sizeof(tagBuf), "%06x", i);
+            store.add({tagBuf, "igrushka", "Igrushka", "Q" + std::to_string(i), "A\"\\\n" + std::to_string(i), 1700000000 + i});
+        }
+        std::string aerr;
+        check(store.save(ansFile, aerr) && fs::is_regular_file(ansFile) && !fs::exists(tmpDir / "Answers.lua.tmp"),
+              "answers writer: atomic rename writes Answers.lua");
+        check(store.records().size() == hv::AnswersStore::kMaxAnswers && store.records().front().tag == "000006",
+              "answers writer: caps stored answers at 20");
+        hv::AnswersStore reloaded;
+        reloaded.loadIfPresent(ansFile);
+        check(reloaded.records().size() == 20 && reloaded.records().back().botName == "Igrushka",
+              "answers writer: round-trips HermesValeAnswers cleanly");
+        fs::remove_all(tmpDir, ec);
+
+        hv::NormalizedRect nr;
+        check(hv::parseNormalizedRect("1250,2500,3000,4000", nr) && nr.valid, "dock: parses normalized rect");
+        const hv::ScreenRect docked = hv::computeDockedRect({100, 40, 1920, 1080}, nr, 12, -8);
+        check(docked.x == 100 + 240 + 12 && docked.y == 40 + 270 - 8 && docked.w == 576 && docked.h == 432,
+              "dock: maps normalized rect onto WoW client area with nudge");
+
+        hv::GameQuestion dq;
+        check(hv::parseChatLogQuestion(
+                  "12/28 19:20:00.123  [5. hv7a3f1c] Oda: [HV:igrushka#a1b2c3@1250,2500,3000,4000] Where is Mankrik?",
+                  "Oda", dq) &&
+                  dq.bot == "igrushka" && dq.tag == "a1b2c3" && dq.dockRect.valid && dq.question == "Where is Mankrik?",
+              "dock: chat bridge extracts [HV:bot#tag@x,y,w,h]");
+
+        hv::GameControl ctrl;
+        check(hv::parseChatLogControl("12/28 19:20:01.000  [5. hv7a3f1c] Oda: [HV:panel=open@1000,2000,3000,4000]",
+                                      "Oda", ctrl) &&
+                  ctrl.kind == hv::GameControlKind::PanelOpen && ctrl.dockRect.valid,
+              "dock: parses [HV:panel=open@...] control marker");
+        check(hv::parseChatLogControl("12/28 19:20:02.000  [5. hv7a3f1c] Oda: [HV:panel=close]", "Oda", ctrl) &&
+                  ctrl.kind == hv::GameControlKind::PanelClose,
+              "dock: parses [HV:panel=close] control marker");
+        check(hv::parseChatLogControl("12/28 19:20:04.000  [5. hv7a3f1c] Oda: [HV:nudge=-15,20]", "Oda", ctrl) &&
+                  ctrl.kind == hv::GameControlKind::Nudge && ctrl.nudgeX == -15 && ctrl.nudgeY == 20,
+              "dock: parses [HV:nudge=dx,dy] control marker");
+        check(!hv::parseChatLogControl("12/28 19:20:05.000  [5. hv7a3f1c] Stranger: [HV:panel=close]", "Oda", ctrl),
+              "dock: ignores control marker from another player");
+
+        hv::AppConfig dc;
+        std::string derr;
+        check(hv::parseAppConfig("dock_enabled = false\ndock_offset_x = -12\ndock_offset_y = 18\n", dc, derr) &&
+                  !dc.dockEnabled && dc.dockOffsetX == -12 && dc.dockOffsetY == 18,
+              "dock: config parses dock_enabled, dock_offset_x, and dock_offset_y");
+
+        // Exact strings emitted by the addon (lua5.1 tests/addon_harness.lua addon/HermesVale --wire).
+        // tests/wire_check.cpp re-checks live output; these pin the same formats in --self-test.
+        const std::string hdr = "12/28 19:30:00.000  |Hchannel:channel:5|h[5. hvf5646c39]|h |Hplayer:Tester-TestRealm|h[Tester]|h: ";
+        hv::GameQuestion wq;
+        check(hv::parseChatLogQuestion(hdr + "[HV:igrushka#068a8c@594,2315,1938,2056] Where is Mankrik?", "Tester", wq) &&
+                  wq.bot == "igrushka" && wq.tag == "068a8c" && wq.dockRect.valid &&
+                  wq.question == "Where is Mankrik?" && wq.channel == "hvf5646c39",
+              "wire: addon [HV:<bot>#<6hex>@x,y,w,h] question parses exactly");
+        check(hv::parseChatLogQuestion(hdr + "[HV:demo#51be0a] And now?", "Tester", wq) &&
+                  wq.bot == "demo" && wq.tag == "51be0a" && !wq.dockRect.valid && wq.question == "And now?",
+              "wire: addon [HV:<bot>#<6hex>] question parses exactly");
+        hv::GameControl wc;
+        check(hv::parseChatLogControl(hdr + "[HV:panel=open@1375,3056,1938,1815]", "Tester", wc) &&
+                  wc.kind == hv::GameControlKind::PanelOpen && wc.dockRect.valid,
+              "wire: addon [HV:panel=open@x,y,w,h] marker parses exactly");
+        check(hv::parseChatLogControl(hdr + "[HV:panel=close]", "Tester", wc) &&
+                  wc.kind == hv::GameControlKind::PanelClose,
+              "wire: addon [HV:panel=close] marker parses exactly");
+        check(hv::parseChatLogControl(hdr + "[HV:dock=on@1375,3056,1938,1815]", "Tester", wc) &&
+                  wc.kind == hv::GameControlKind::DockOn && wc.dockRect.valid &&
+                  hv::parseChatLogControl(hdr + "[HV:dock=off]", "Tester", wc) &&
+                  wc.kind == hv::GameControlKind::DockOff,
+              "wire: addon [HV:dock=on@...] and [HV:dock=off] markers parse exactly");
+        check(hv::parseChatLogControl(hdr + "[HV:nudge=-10,14]", "Tester", wc) &&
+                  wc.kind == hv::GameControlKind::Nudge && wc.nudgeX == -10 && wc.nudgeY == 14,
+              "wire: addon [HV:nudge=dx,dy] marker parses exactly");
     }
 
     std::cout << (checks - failures) << "/" << checks << " checks passed\n";

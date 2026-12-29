@@ -246,6 +246,7 @@ struct XApi {
     int (*Pending)(XDisplay*) = nullptr;
     int (*NextEvent)(XDisplay*, XEventMin*) = nullptr;
     int (*Sync)(XDisplay*, int) = nullptr;
+    int (*PeekEvent)(XDisplay*, XEventMin*) = nullptr;
     int (*ConnectionNumber)(XDisplay*) = nullptr;
     int (*QueryKeymap)(XDisplay*, char*) = nullptr;
     int (*(*SetErrorHandler)(int (*)(XDisplay*, void*)))(XDisplay*, void*) = nullptr;
@@ -264,7 +265,7 @@ bool loadX(XApi& x) {
            sym(x.lib, "XDefaultRootWindow", x.DefaultRootWindow) &&
            sym(x.lib, "XKeysymToKeycode", x.KeysymToKeycode) && sym(x.lib, "XGrabKey", x.GrabKey) &&
            sym(x.lib, "XUngrabKey", x.UngrabKey) && sym(x.lib, "XPending", x.Pending) &&
-           sym(x.lib, "XNextEvent", x.NextEvent) && sym(x.lib, "XSync", x.Sync) &&
+           sym(x.lib, "XNextEvent", x.NextEvent) && sym(x.lib, "XSync", x.Sync) && sym(x.lib, "XPeekEvent", x.PeekEvent) &&
            sym(x.lib, "XConnectionNumber", x.ConnectionNumber) && sym(x.lib, "XQueryKeymap", x.QueryKeymap) &&
            sym(x.lib, "XSetErrorHandler", x.SetErrorHandler);
 }
@@ -277,6 +278,8 @@ constexpr unsigned int kMod2Mask = 1 << 4;
 constexpr unsigned int kMod4Mask = 1 << 6;
 constexpr int kGrabModeAsync = 1;
 constexpr int kKeyPress = 2;
+constexpr int kKeyRelease = 3;
+constexpr int kMappingNotify = 34;
 
 std::atomic<int> g_xErrors{0};
 int countXError(XDisplay*, void*) {
@@ -300,6 +303,7 @@ struct HotkeyListener::Impl {
     int keycode = 0;
     unsigned long root = 0;
     unsigned int mods = 0;
+    unsigned long keysym = 0;
 };
 
 HotkeyListener::~HotkeyListener() { stop(); }
@@ -333,6 +337,7 @@ HotkeyStatus HotkeyListener::start(const HotkeySpec& spec, std::atomic<int>* tog
     // Letters are Latin-1 keysyms; digits likewise.
     const unsigned long keysym = static_cast<unsigned char>(
         std::isalpha(static_cast<unsigned char>(spec.key)) ? std::tolower(static_cast<unsigned char>(spec.key)) : spec.key);
+    impl_->keysym = keysym;
     impl_->keycode = x.KeysymToKeycode(impl_->dpy, keysym);
     impl_->root = x.DefaultRootWindow(impl_->dpy);
     if (!impl_->keycode) {
@@ -367,6 +372,7 @@ HotkeyStatus HotkeyListener::start(const HotkeySpec& spec, std::atomic<int>* tog
     Impl* im = impl_;
     im->thread = std::thread([im, toggleRequests] {
         const int fd = im->x.ConnectionNumber(im->dpy);
+        auto lastPress = std::chrono::steady_clock::time_point{};
                 while (!im->stop) {
             fd_set fds;
             FD_ZERO(&fds);
@@ -376,8 +382,36 @@ HotkeyStatus HotkeyListener::start(const HotkeySpec& spec, std::atomic<int>* tog
             while (im->x.Pending(im->dpy) > 0) {
                 XEventMin ev;
                 im->x.NextEvent(im->dpy, &ev);
-                if (ev.type == kKeyPress && static_cast<int>(ev.xkey.keycode) == im->keycode && toggleRequests)
-                    toggleRequests->fetch_add(1);
+                if (ev.type == kMappingNotify) {
+                    const unsigned int locks[] = {0, kLockMask, kMod2Mask, kLockMask | kMod2Mask};
+                    for (unsigned int l : locks)
+                        im->x.UngrabKey(im->dpy, im->keycode, im->mods | l, im->root);
+                    const int nk = im->x.KeysymToKeycode(im->dpy, im->keysym);
+                    if (nk) {
+                        im->keycode = nk;
+                        for (unsigned int l : locks)
+                            im->x.GrabKey(im->dpy, im->keycode, im->mods | l, im->root, 0, kGrabModeAsync, kGrabModeAsync);
+                        im->x.Sync(im->dpy, 0);
+                    }
+                    continue;
+                }
+                if (ev.type == kKeyRelease && im->x.Pending(im->dpy) > 0) {
+                    XEventMin next{};
+                    im->x.PeekEvent(im->dpy, &next);
+                    if (next.type == kKeyPress && next.xkey.keycode == ev.xkey.keycode &&
+                        next.xkey.time == ev.xkey.time) {
+                        im->x.NextEvent(im->dpy, &next);
+                        continue;
+                    }
+                }
+                if (ev.type == kKeyPress && static_cast<int>(ev.xkey.keycode) == im->keycode && toggleRequests) {
+                    const auto now = std::chrono::steady_clock::now();
+                    if (lastPress.time_since_epoch().count() == 0 ||
+                        std::chrono::duration_cast<std::chrono::milliseconds>(now - lastPress).count() >= 120) {
+                        lastPress = now;
+                        toggleRequests->fetch_add(1);
+                    }
+                }
             }
         }
     });

@@ -7,7 +7,7 @@ A lean, read-only **World of Warcraft: Forever** companion addon and desktop HUD
 - **Direct localhost wiring (`kind = hermes_local`)**: Talks straight to your local Hermes Agent Gateway API (`http://127.0.0.1:8642/p/<profile>/v1/chat/completions`) with your agent's full `SOUL.md`, memory, skills, tools, and session continuity (`X-Hermes-Session-Id`) — no Discord round-trip or external API fees. Also supports `hermes chat -Q --oneshot` CLI mode if you don't run the gateway API.
 - **Discord fallback (`kind = discord`)**: Posts tagged `[HV#<6hex>]` questions with your character, zone, quest log, and QuestData/Wowhead references to a configured Discord channel and watches for your Hermes bot's reply.
 - **Clean coexistence with BlackGrok Mountain**: Distinct addon folder (`HermesVale`), SavedVariables (`HermesValeDB`), slash commands (`/hv`, `/hermesvale`), chat-log tag (`[HV:<bot>]`), Discord tag (`[HV#<6hex>]`), minimap ring position, default hotkey (`Ctrl+Shift+H`), and config directory (`~/.config/hermesvale` / `%APPDATA%\HermesVale`).
-- **Strictly read-only**: Never automates gameplay, sends inputs, or reads WoW memory. Uses only SavedVariables and `Logs/WoWChatLog.txt`.
+- **Strictly read-only**: Never automates gameplay, sends inputs, or reads WoW memory. Uses only SavedVariables, a private chat channel logged to `Logs/WoWChatLog.txt`, and `Answers.lua` loaded on `/reload`.
 
 ## Quick Start
 
@@ -56,13 +56,26 @@ Need help wiring your Hermes agent? Open [docs/setup-prompts.md](docs/setup-prom
 
 In WoW, type `/reload`. Press **`Ctrl+Shift+H`** to show or hide the HUD. Click the teal **H** icon on the minimap ring (or run `/hv`) to open the in-game quest panel.
 
-## Asking your Hermes Agent (v0.1.1)
+## Asking your Hermes Agent
 
-Press **Ctrl+Shift+H**. The HUD expands if it was collapsed and puts the cursor in its input box. Type the question and press **Enter**. The HUD sends it directly to your configured local Hermes Agent (or through the configured Discord fallback), with your character, zone, coordinates, and quest log, and shows the answer. The HUD has to be running: start it with `hermesvale --watch-wow`, or see [scripts/autostart](scripts/autostart) for login auto-start.
+Press **`Ctrl+Shift+H`**. The HUD expands if it was collapsed and puts the cursor in its input box. Type the question and press **Enter**. The HUD sends it directly to your configured local Hermes Agent (or through the configured Discord fallback), with your character, zone, coordinates, and quest log, and shows the answer. The HUD has to be running: start it with `hermesvale --watch-wow`, or see [scripts/autostart](scripts/autostart) for login auto-start.
 
-The in-game panel searches bundled quests. Type a quest, NPC, or place, for example Mankrik, to see locations from the addon's own data.
+### Docked live answers over the in-game panel (v0.2.0)
 
-HermesVale v0.1.0 whispered a tagged question to your own character so the HUD could read it from the chat log. On WoW Forever the server rejects that whisper ("No player named ... is currently playing."), and the client writes the chat log to disk in bursts several minutes apart. Since v0.1.1 the panel sends no chat. Pressing Enter there, or typing `/hv ask`, shows how to ask on the HUD. The HUD still reads tagged lines from the chat log if any arrive, for example from a custom channel.
+With docked mode on (the default), replies appear directly over the in-game `/hv` panel's results area in close to real time, so you don't need `/reload` to read them:
+
+- Each outbound question carries the panel's resolution-independent results rectangle inside the `[HV:<bot>#<6hex>@x,y,w,h]` tag. Moving or resizing the panel updates the rectangle on the next send, without extra chat messages.
+- The HUD finds the WoW client window (X11 / Wine on Linux, Win32 on Windows) and draws a borderless, always-on-top, click-through answer box styled like WoW chat over the panel's results area.
+- The docked box hides whenever WoW loses focus, is minimized, or the `/hv` panel closes (`[HV:panel=close]`).
+- Adjust alignment with `/hv dock nudge <x> <y>` (or `dock_offset_x` / `dock_offset_y` in `config.ini`), and toggle it with `/hv dock on|off` (or `dock_enabled = true|false`). The **Get answer** button stays available as a backup.
+
+### Asking from inside the game (v0.2.0)
+
+You can ask your Hermes bot from the in-game `/hv` panel without leaving WoW:
+
+1. **Outbound (game to HUD):** Pressing Enter in the panel, or typing `/hv ask <question>`, joins a private per-character custom chat channel (`hv<8hex>`, passworded and hidden from your chat tabs), posts `[HV:<bot>#<6hex>] <question>`, and toggles `LoggingChat(false)` / `LoggingChat(true)` to flush `Logs/WoWChatLog.txt` to disk. The HUD reads your own character's lines, ignores `[BGM:...]` lines from BlackGrok Mountain, matches replies by tag, and forwards the question to the selected bot.
+2. **Inbound (HUD to game):** When the bot replies, the HUD shows the answer on the overlay and atomically writes the latest answers to `Interface/AddOns/HermesVale/Answers.lua`. `--install-addon --force` keeps existing answers.
+3. **Reload:** WoW only reads addon Lua files at login or `/reload`. While a question is pending, a **Get answer** button appears in the panel footer; clicking it calls `ReloadUI()` and reopens the panel with new answers marked `[NEW]`. For instant answers with no reload, use the docked box, or press `Ctrl+Shift+H` and ask on the HUD.
 
 Drag the grip in the panel's bottom-right corner to resize it between 320x250 and 800x760. Its size and position are saved per account, and the result rows reflow to fit.
 
@@ -75,7 +88,9 @@ Drag the grip in the panel's bottom-right corner to resize it between 320x250 an
 | `/hv opacity [10-100]` | Adjust panel opacity (default 30%) |
 | `/hv minimap` | Restore the minimap button on the ring edge |
 | `/hv find <text>` | Search bundled quests |
-| `/hv ask [question]` | Show how to ask the selected bot on the HUD |
+| `/hv ask <question>` | Send a question to the selected bot from inside the game |
+| `/hv dock on\|off` | Turn the docked click-through answer box on or off |
+| `/hv dock nudge <x> <y>` | Nudge the docked answer box by pixels |
 | `/hv status` | Print current character snapshot status |
 
 ## CLI Flags

@@ -5,7 +5,7 @@
 -- No protected calls, no targeting, no network, and no link to the overlay
 -- beyond the SavedVariables file the overlay already reads.
 
-local VERSION = "0.1.1"
+local VERSION = "0.2.0"
 local PREFIX = "|cff57c7a6HermesVale|r: "
 
 -- Must match the overlay's default show/hide hotkey (hud_hotkey in config.ini).
@@ -341,20 +341,17 @@ function HV.TooltipLines()
 end
 
 function HV.PanelHint()
-    return "Ask |cffffffff" .. HV.CurrentBot().name .. "|r on the HUD: press |cffffffff" .. HUD_HOTKEY ..
-        "|r, type, Enter. Right-click the minimap button to switch bots."
+    return "Press Enter to ask |cffffffff" .. HV.CurrentBot().name .. "|r in-game (/reload for reply) or |cffffffff" ..
+        HUD_HOTKEY .. "|r for instant HUD replies. Right-click minimap to switch bots."
 end
 
 -- ---------------------------------------------------------------- chat-log bridge
 
 local statusText
 
--- The addon cannot use the network. v0.1.0 sent a tagged self-whisper so the
--- desktop HUD could read it from Logs/WoWChatLog.txt. On WoW Forever that
--- whisper is rejected ("No player named ... is currently playing"), and the
--- client writes the chat log in bursts minutes apart, so the panel no longer
--- sends chat. It keeps the bundled quest search and points to the HUD hotkey,
--- which opens the HUD with the keyboard in its input box.
+-- Outbound questions go over a private per-character custom chat channel with
+-- a LoggingChat(false)/(true) flush so the HUD reads them from WoWChatLog.txt.
+-- Inbound answers are written by the HUD to Answers.lua and loaded on /reload.
 function HV.BotIndex()
     local i = tonumber(db().bot) or 1
     local saved = db().botId
@@ -423,28 +420,217 @@ function HV.CycleBot()
     return bot
 end
 
+local function hash32(s)
+    local h = 5381
+    for i = 1, #s do
+        h = (h * 33 + string.byte(s, i)) % 4294967296
+    end
+    return h
+end
+
+local function answerKey(a)
+    if type(a) ~= "table" then return "" end
+    if type(a.tag) == "string" and a.tag ~= "" then return a.tag end
+    return tostring(a.time or 0) .. ":" .. tostring(a.question or "")
+end
+
+function HV.ChannelInfo()
+    local name = safe(UnitName, "player") or "player"
+    local realm = safe(GetRealmName) or ""
+    local key = name .. "@" .. realm
+    if type(db().channels) ~= "table" then db().channels = {} end
+    local c = db().channels[key]
+    if type(c) ~= "table" or type(c.name) ~= "string" or c.name == "" then
+        local h1 = hash32(key .. ":hv:chan")
+        local h2 = hash32(key .. ":hv:pass:" .. tostring(safe(time) or 0))
+        c = {
+            name = string.format("hv%08x", h1),
+            password = string.format("%08x", h2),
+        }
+        db().channels[key] = c
+    end
+    return c.name, c.password
+end
+
+function HV.HideChannel(chanName)
+    if type(chanName) ~= "string" or chanName == "" then return end
+    if type(ChatFrame_RemoveChannel) ~= "function" then return end
+    local n = tonumber(NUM_CHAT_WINDOWS) or 10
+    for i = 1, n do
+        local cf = _G["ChatFrame" .. i]
+        if cf then safe(ChatFrame_RemoveChannel, cf, chanName) end
+    end
+end
+
+function HV.EnsureChannel()
+    local chanName, pass = HV.ChannelInfo()
+    local idx = safe(GetChannelName, chanName)
+    if type(idx) == "number" and idx > 0 then
+        HV.HideChannel(chanName)
+        return idx, chanName
+    end
+    if type(JoinChannelByName) == "function" then
+        safe(JoinChannelByName, chanName, pass)
+    elseif type(JoinTemporaryChannel) == "function" then
+        safe(JoinTemporaryChannel, chanName, pass)
+    end
+    HV.HideChannel(chanName)
+    idx = safe(GetChannelName, chanName)
+    return (type(idx) == "number" and idx or 0), chanName
+end
+
 function HV.EnableChatLog()
     if type(LoggingChat) ~= "function" then return false end
     if not safe(LoggingChat) then safe(LoggingChat, true) end
     return safe(LoggingChat) and true or false
 end
 
--- Status shown when Enter is pressed in the panel. Never says "Sent": the
--- panel cannot deliver a question to the HUD.
-function HV.AskStatus()
-    return "To ask |cff57c7a6" .. HV.CurrentBot().name .. "|r, press |cffffffff" .. HUD_HOTKEY ..
-        "|r, type your question on the HUD, and press Enter. This panel searches bundled quests."
+-- Toggle LoggingChat off then on to flush WoW's buffered Logs/WoWChatLog.txt
+-- to disk. Also schedules a short deferred toggle for the echoed channel line.
+function HV.FlushChatLog(deferOnly)
+    if type(LoggingChat) ~= "function" then return false end
+    if not deferOnly then
+        safe(LoggingChat, false)
+        safe(LoggingChat, true)
+    end
+    if C_Timer and C_Timer.After then
+        C_Timer.After(0.5, function()
+            safe(LoggingChat, false)
+            safe(LoggingChat, true)
+        end)
+    end
+    return safe(LoggingChat) and true or false
 end
 
--- Kept for /hv ask and the Enter key. Sends no chat; returns the status line.
+function HV.NextTag()
+    db().tagSeq = (tonumber(db().tagSeq) or 0) + 1
+    local seed = tostring(db().tagSeq) .. ":" .. tostring(safe(time) or 0) .. ":" .. tostring(safe(UnitName, "player") or "")
+    return string.format("%06x", hash32(seed) % 16777216)
+end
+
+function HV.Answers()
+    if type(_G.HermesValeAnswers) == "table" then
+        return _G.HermesValeAnswers
+    end
+    return {}
+end
+
+function HV.PendingQuestions()
+    if type(db().pending) ~= "table" then db().pending = {} end
+    return db().pending
+end
+
+function HV.HasPending()
+    return #HV.PendingQuestions() > 0
+end
+
+function HV.IsNewAnswer(a)
+    local k = answerKey(a)
+    if k == "" then return false end
+    local seen = db().seenAnswers
+    return not (type(seen) == "table" and seen[k])
+end
+
+function HV.MarkAnswersSeen()
+    local answers = HV.Answers()
+    if #answers == 0 then return end
+    if type(db().seenAnswers) ~= "table" then db().seenAnswers = {} end
+    for _, a in ipairs(answers) do
+        local k = answerKey(a)
+        if k ~= "" then db().seenAnswers[k] = true end
+    end
+end
+
+-- Drops pending entries whose tags have arrived in HermesValeAnswers.
+-- Returns the number of unseen answers currently loaded.
+function HV.SyncAnswers()
+    local answers = HV.Answers()
+    local answered = {}
+    local newCount = 0
+    for _, a in ipairs(answers) do
+        if type(a) == "table" then
+            if type(a.tag) == "string" and a.tag ~= "" then
+                answered[string.lower(a.tag)] = true
+            end
+            if HV.IsNewAnswer(a) then newCount = newCount + 1 end
+        end
+    end
+    local pend = HV.PendingQuestions()
+    local kept = {}
+    for _, p in ipairs(pend) do
+        local tag = type(p) == "table" and type(p.tag) == "string" and string.lower(p.tag) or ""
+        if tag == "" or not answered[tag] then
+            kept[#kept + 1] = p
+        end
+    end
+    db().pending = kept
+    return newCount
+end
+
+function HV.FormatAnswers()
+    local blocks = {}
+    local pend = HV.PendingQuestions()
+    for i = #pend, 1, -1 do
+        local p = pend[i]
+        if type(p) == "table" then
+            blocks[#blocks + 1] = string.format("|cff57c7a6[Pending #%s]|r |cffffffff%s|r: %s",
+                tostring(p.tag or ""), tostring(p.botName or p.bot or "Bot"), tostring(p.question or ""))
+        end
+    end
+    local answers = HV.Answers()
+    local shown = 0
+    for i = #answers, 1, -1 do
+        if shown >= 5 then break end
+        local a = answers[i]
+        if type(a) == "table" then
+            local badge = HV.IsNewAnswer(a) and "|cff66dd88[NEW]|r " or ""
+            local who = tostring(a.botName or a.bot or "Bot")
+            local q = tostring(a.question or "")
+            local ans = tostring(a.answer or "")
+            blocks[#blocks + 1] = string.format("%s|cff57c7a6%s|r - |cffffffff%s|r\n|cffe8e0d5%s|r",
+                badge, who, q, ans)
+            shown = shown + 1
+        end
+    end
+    return table.concat(blocks, "\n\n")
+end
+
+function HV.AskStatus(botName)
+    local name = botName or HV.CurrentBot().name
+    return name .. " usually answers in ~20-30s; the HUD shows it instantly."
+end
+
+-- Sends a tagged question over the private per-character channel and flushes
+-- Logs/WoWChatLog.txt so the HUD picks it up. Returns (statusMsg, sentBool).
 function HV.SendQuestion(text)
-    if trim(text) == "" then return nil end
-    return HV.AskStatus()
+    local q = trim(text)
+    if q == "" then return nil, false end
+    HV.EnableChatLog()
+    local chanIdx, chanName = HV.EnsureChannel()
+    if chanIdx == 0 then
+        return "Joining private channel " .. chanName .. "... press Enter once more to send.", false
+    end
+    local bot = HV.CurrentBot()
+    local tag = HV.NextTag()
+    local rect = (HV.DockEnabled and HV.DockEnabled() and HV.EncodeResultsRect and HV.EncodeResultsRect()) or ""
+    local wire = "[HV:" .. bot.id .. "#" .. tag .. rect .. "] " .. q
+    safe(SendChatMessage, wire, "CHANNEL", nil, chanIdx)
+    HV.FlushChatLog()
+    local pend = HV.PendingQuestions()
+    pend[#pend + 1] = {
+        tag = tag,
+        bot = bot.id,
+        botName = bot.name,
+        question = q,
+        askedAt = safe(time) or 0,
+    }
+    while #pend > 20 do table.remove(pend, 1) end
+    return "Sent to |cff57c7a6" .. bot.name .. "|r (#" .. tag .. "). " .. HV.AskStatus(bot.name), true
 end
 
 -- ---------------------------------------------------------------- panel
 
-local panel, searchBox, resultLines
+local panel, searchBox, resultLines, answerText, getAnswerBtn
 
 local function setShown(frame, shown)
     if not frame then return end
@@ -482,27 +668,50 @@ end
 
 function HV.RefreshResults(query)
     if not resultLines then return end
-    local results, total = HV.Search(query)
-    for i, row in ipairs(resultLines) do
-        local e = results[i]
-        row.hasResult = e ~= nil
-        if e then
-            local head, where, note = HV.FormatResult(e)
-            row.head:SetText(head)
-            row.where:SetText(where)
-            row.note:SetText(note or "")
-            setShown(row, true)
-        else
+    HV.SyncAnswers()
+    local q = trim(query)
+    local showAnswers = (q == "") and (HV.HasPending() or #HV.Answers() > 0)
+    local results, total = {}, 0
+    if showAnswers then
+        for _, row in ipairs(resultLines) do
+            row.hasResult = false
             setShown(row, false)
         end
+        if answerText then
+            answerText:SetText(HV.FormatAnswers())
+            setShown(answerText, true)
+        end
+    else
+        if answerText then setShown(answerText, false) end
+        results, total = HV.Search(query)
+        for i, row in ipairs(resultLines) do
+            local e = results[i]
+            row.hasResult = e ~= nil
+            if e then
+                local head, where, note = HV.FormatResult(e)
+                row.head:SetText(head)
+                row.where:SetText(where)
+                row.note:SetText(note or "")
+                setShown(row, true)
+            else
+                setShown(row, false)
+            end
+        end
     end
-    local q = trim(query)
     local msg
-    if q == "" then
+    if showAnswers then
+        if HV.HasPending() then
+            local pend = HV.PendingQuestions()
+            local last = pend[#pend]
+            msg = HV.AskStatus(last and last.botName or HV.CurrentBot().name)
+        else
+            msg = "In-game answers loaded. Type to search quests or press Enter to ask |cff57c7a6" .. HV.CurrentBot().name .. "|r."
+        end
+    elseif q == "" then
         local n = type(HermesValeQuestData) == "table" and #HermesValeQuestData or 0
-        msg = string.format("Type a quest, NPC, or place, e.g. Mankrik. %d bundled entries.", n)
+        msg = string.format("Type a question + Enter, or search %d bundled quests (e.g. Mankrik).", n)
     elseif total == 0 then
-        msg = "No bundled match. Press |cffffffff" .. HUD_HOTKEY .. "|r to ask |cff57c7a6" .. HV.CurrentBot().name .. "|r on the HUD."
+        msg = "No bundled match. Press Enter to ask |cff57c7a6" .. HV.CurrentBot().name .. "|r (or |cffffffff" .. HUD_HOTKEY .. "|r on the HUD)."
     else
         msg = string.format("%d match%s for \"%s\"%s", total, total == 1 and "" or "es", q,
             total > #results and string.format(" (showing %d)", #results) or "")
@@ -568,7 +777,7 @@ end
 
 -- Rectangles in panel coordinates, origin bottom-left, y growing upward.
 -- statusH and hintH are the rendered (wrapped) heights of those strings.
-function HV.FooterLayout(w, h, statusH, hintH)
+function HV.FooterLayout(w, h, statusH, hintH, hasPending)
     w, h = HV.ClampPanelSize(w, h)
     statusH = math.max(10, tonumber(statusH) or 12)
     hintH = math.max(10, tonumber(hintH) or 12)
@@ -580,11 +789,116 @@ function HV.FooterLayout(w, h, statusH, hintH)
     L.label = { x = 32, y = 7, w = math.max(20, L.slider.x - 6 - 32), h = 14 }
     L.hint = { x = 14, y = CONTROLS_H + 2, w = textW, h = hintH }
     L.status = { x = 14, y = L.hint.y + hintH + FOOTER_GAP, w = textW, h = statusH }
-    L.footerTop = L.status.y + statusH + 6          -- top edge of the footer block
+    if hasPending then
+        L.getBtn = { x = 14, y = L.status.y + statusH + FOOTER_GAP, w = 110, h = 22 }
+        L.footerTop = L.getBtn.y + L.getBtn.h + 6
+    else
+        L.footerTop = L.status.y + statusH + 6      -- top edge of the footer block
+    end
     local avail = h - RESULTS_TOP - L.footerTop
     L.rows = math.max(0, math.min(MAX_RESULTS, math.floor(avail / ROW_H)))
     L.rowW = w - 28
     return L
+end
+
+
+-- ---------------------------------------------------------------- docked overlay
+
+function HV.DockEnabled()
+    local d = db()
+    if d.dockEnabled == nil then return true end
+    return d.dockEnabled and true or false
+end
+
+function HV.SetDockEnabled(on)
+    local d = db()
+    d.dockEnabled = on and true or false
+    return d.dockEnabled
+end
+
+function HV.DockOffset()
+    local d = db()
+    return tonumber(d.dockOffsetX) or 0, tonumber(d.dockOffsetY) or 0
+end
+
+function HV.SetDockOffset(dx, dy)
+    local x, y = tonumber(dx), tonumber(dy)
+    if not x or not y or x ~= x or y ~= y then return nil, nil end
+    x = math.max(-2000, math.min(2000, math.floor(x + 0.5)))
+    y = math.max(-2000, math.min(2000, math.floor(y + 0.5)))
+    local d = db()
+    d.dockOffsetX, d.dockOffsetY = x, y
+    return x, y
+end
+
+-- Computes the panel's results-area rect normalized to [0, 1] in top-left screen
+-- coordinates (resolution- and UI-scale-independent). Returns nx, ny, nw, nh or nil.
+function HV.ResultsRectNormalized(frameOverride)
+    local f = frameOverride or panel
+    if not f or not f.GetLeft or not f.GetTop or not f.GetWidth or not f.GetHeight then return nil end
+    local left = safe(f.GetLeft, f)
+    local top = safe(f.GetTop, f)
+    local w = safe(f.GetWidth, f)
+    local h = safe(f.GetHeight, f)
+    if type(left) ~= "number" or type(top) ~= "number" or type(w) ~= "number" or type(h) ~= "number" then
+        return nil
+    end
+    if w <= 0 or h <= 0 then return nil end
+    local sw = (type(GetScreenWidth) == "function") and safe(GetScreenWidth) or nil
+    local sh = (type(GetScreenHeight) == "function") and safe(GetScreenHeight) or nil
+    if type(sw) ~= "number" or type(sh) ~= "number" or sw <= 0 or sh <= 0 then return nil end
+
+    local pScale = (f.GetEffectiveScale and safe(f.GetEffectiveScale, f)) or 1
+    if type(pScale) ~= "number" or pScale <= 0 then pScale = 1 end
+    local uScale = (UIParent and UIParent.GetEffectiveScale and safe(UIParent.GetEffectiveScale, UIParent)) or 1
+    if type(uScale) ~= "number" or uScale <= 0 then uScale = 1 end
+
+    local screenW = sw * uScale
+    local screenH = sh * uScale
+    local L = HV.FooterLayout(w, h, 14, 14, HV.HasPending())
+    local rx = left + 14
+    local ryTop = top - RESULTS_TOP
+    local rw = math.max(24, w - 28)
+    local rh = math.max(24, h - RESULTS_TOP - L.footerTop)
+
+    local nx = (rx * pScale) / screenW
+    local ny = 1.0 - ((ryTop * pScale) / screenH)
+    local nw = (rw * pScale) / screenW
+    local nh = (rh * pScale) / screenH
+
+    nx = math.max(0, math.min(1, nx))
+    ny = math.max(0, math.min(1, ny))
+    nw = math.max(0.02, math.min(1 - nx, nw))
+    nh = math.max(0.02, math.min(1 - ny, nh))
+    return nx, ny, nw, nh
+end
+
+-- Encodes the normalized results-area rect as "@xxxx,yyyy,wwww,hhhh" (0..10000).
+function HV.EncodeResultsRect(frameOverride)
+    local nx, ny, nw, nh = HV.ResultsRectNormalized(frameOverride)
+    if not nx then return "" end
+    local function q10k(v)
+        return math.max(0, math.min(10000, math.floor(v * 10000 + 0.5)))
+    end
+    return string.format("@%d,%d,%d,%d", q10k(nx), q10k(ny), q10k(nw), q10k(nh))
+end
+
+-- Sends a compact dock control marker on the private channel and flushes the chat log.
+-- If joinIfNeeded is false, skips quietly when the channel has not been joined yet.
+function HV.SendControl(payload, joinIfNeeded)
+    if not payload or payload == "" then return false end
+    local chanIdx = 0
+    if joinIfNeeded then
+        HV.EnableChatLog()
+        chanIdx = HV.EnsureChannel()
+    elseif type(GetChannelName) == "function" then
+        local chanName = HV.ChannelInfo()
+        chanIdx = safe(GetChannelName, chanName) or 0
+    end
+    if not chanIdx or chanIdx == 0 then return false end
+    safe(SendChatMessage, "[HV:" .. payload .. "]", "CHANNEL", nil, chanIdx)
+    HV.FlushChatLog()
+    return true
 end
 
 local function stringHeight(fs, fallback)
@@ -612,9 +926,23 @@ function HV.LayoutPanel()
     local textW = HV.ClampPanelSize(w, h) - 28
     if panel.hint and panel.hint.SetWidth then panel.hint:SetWidth(textW) end
     if statusText and statusText.SetWidth then statusText:SetWidth(textW) end
-    local L = HV.FooterLayout(w, h, stringHeight(statusText, 12), stringHeight(panel.hint, 22))
+    local hasPending = HV.HasPending()
+    local L = HV.FooterLayout(w, h, stringHeight(statusText, 12), stringHeight(panel.hint, 22), hasPending)
     placeTop(statusText, L.status.x, L.status.y + L.status.h, h, L.status.w)
     placeTop(panel.hint, L.hint.x, L.hint.y + L.hint.h, h, L.hint.w)
+    if getAnswerBtn then
+        if hasPending and L.getBtn then
+            getAnswerBtn:ClearAllPoints()
+            getAnswerBtn:SetPoint("BOTTOMLEFT", panel, "BOTTOMLEFT", L.getBtn.x, L.getBtn.y)
+            getAnswerBtn:SetSize(L.getBtn.w, L.getBtn.h)
+            setShown(getAnswerBtn, true)
+        else
+            setShown(getAnswerBtn, false)
+        end
+    end
+    if answerText and answerText.SetWidth then
+        answerText:SetWidth(L.rowW)
+    end
     if showBox then
         showBox:ClearAllPoints()
         showBox:SetPoint("BOTTOMLEFT", panel, "BOTTOMLEFT", L.check.x, L.check.y)
@@ -711,9 +1039,12 @@ local function makePanel()
         HV.RefreshResults(self:GetText())
     end)
     searchBox:SetScript("OnEscapePressed", function(self) self:ClearFocus() end)
-    -- Enter does not send chat (see HV.SendQuestion); it explains how to ask.
+    -- Enter sends the question to the private channel and flushes the chat log.
     searchBox:SetScript("OnEnterPressed", function(self)
-        local msg = HV.SendQuestion(self:GetText())
+        local msg, sent = HV.SendQuestion(self:GetText())
+        if sent and self.SetText then
+            self:SetText("")
+        end
         if msg and statusText then statusText:SetText(msg) end
         self:ClearFocus()
         HV.LayoutPanel()
@@ -741,6 +1072,33 @@ local function makePanel()
         row.hasResult = false
         resultLines[i] = row
     end
+
+    answerText = panel:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    answerText:SetPoint("TOPLEFT", panel, "TOPLEFT", 14, -RESULTS_TOP)
+    answerText:SetJustifyH("LEFT")
+    if answerText.SetJustifyV then answerText:SetJustifyV("TOP") end
+    if answerText.SetWordWrap then answerText:SetWordWrap(true) end
+    answerText:SetWidth(350)
+    shadow(answerText)
+    setShown(answerText, false)
+    panel.answerText = answerText
+
+    getAnswerBtn = CreateFrame("Button", "HermesValeGetAnswerButton", panel, "UIPanelButtonTemplate")
+    getAnswerBtn:SetSize(110, 22)
+    getAnswerBtn:SetText("Get answer")
+    getAnswerBtn:SetScript("OnClick", function()
+        db().reloadedForAnswer = true
+        safe(ReloadUI)
+    end)
+    setShown(getAnswerBtn, false)
+    panel.getAnswerBtn = getAnswerBtn
+
+    panel:SetScript("OnHide", function()
+        HV.MarkAnswersSeen()
+        if HV.DockEnabled() then
+            HV.SendControl("panel=close", false)
+        end
+    end)
 
     -- Footer, bottom to top: controls row (checkbox, slider, grip), hint, status.
     -- Every footer string is anchored by its TOP so wrapped lines grow downward
@@ -832,6 +1190,11 @@ local function makePanel()
     end
     panel:Hide()
     HV.LayoutPanel()
+    panel:SetScript("OnShow", function()
+        if HV.DockEnabled() then
+            HV.SendControl("panel=open" .. HV.EncodeResultsRect(), false)
+        end
+    end)
     return panel
 end
 
@@ -997,6 +1360,8 @@ local function printHelp()
     print("  /hv minimap       restore the HermesVale minimap button")
     print("  /hv bot [name] show or choose the active Hermes bot")
     print("  /hv opacity <0-100> set the panel background opacity")
+    print("  /hv dock on|off   toggle the docked click-through answer box")
+    print("  /hv dock nudge <x> <y> nudge the docked answer box in pixels")
     print("  /hv ask <question> show how to ask the selected bot (press " .. HUD_HOTKEY .. " and type on the HUD)")
     print("  /hv status        show the latest snapshot status")
     print("  /hv snapshot      record a fresh snapshot now")
@@ -1019,11 +1384,38 @@ local function handleCommand(msg)
         local v = HV.SetOpacity(rest)
         if v then print(PREFIX .. "panel opacity " .. v .. "%.")
         else print(PREFIX .. "panel opacity is " .. HV.Opacity() .. "%. Use /hv opacity <0-100>.") end
+    elseif cmd == "dock" then
+        local sub, args = trim(rest):match("^(%S*)%s*(.-)$")
+        sub = string.lower(sub or "")
+        if sub == "on" then
+            HV.SetDockEnabled(true)
+            HV.SendControl("dock=on" .. HV.EncodeResultsRect(), true)
+            print(PREFIX .. "docked answer box enabled.")
+        elseif sub == "off" then
+            HV.SetDockEnabled(false)
+            HV.SendControl("dock=off", true)
+            print(PREFIX .. "docked answer box disabled (use Get answer to reload).")
+        elseif sub == "nudge" then
+            local xs, ys = trim(args):match("^(%S+)%s+(%S+)$")
+            local nx, ny = HV.SetDockOffset(xs, ys)
+            if nx then
+                HV.SendControl("nudge=" .. nx .. "," .. ny, true)
+                print(PREFIX .. "dock nudge set to " .. nx .. ", " .. ny .. " px.")
+            else
+                local cx, cy = HV.DockOffset()
+                print(PREFIX .. "dock nudge is " .. cx .. ", " .. cy .. " px. Use /hv dock nudge <x> <y>.")
+            end
+        else
+            local cx, cy = HV.DockOffset()
+            print(PREFIX .. "dock is " .. (HV.DockEnabled() and "on" or "off") ..
+                  " (nudge " .. cx .. ", " .. cy .. " px). Use /hv dock on|off or /hv dock nudge <x> <y>.")
+        end
     elseif cmd == "bot" then
         HV.SelectBot(rest)
         print(PREFIX .. "questions go to " .. HV.CurrentBot().name .. ". Right-click the minimap button to switch.")
     elseif cmd == "ask" then
-        print(PREFIX .. HV.AskStatus())
+        local msg = HV.SendQuestion(rest)
+        if msg then print(PREFIX .. msg) end
     elseif cmd == "status" then
         printStatus()
     elseif cmd == "snapshot" then
@@ -1063,15 +1455,32 @@ local function scheduleSnapshot(reason)
     end
 end
 
+local flushPending = false
 frame:RegisterEvent("PLAYER_LOGIN")
 frame:RegisterEvent("PLAYER_ENTERING_WORLD")
 frame:RegisterEvent("ZONE_CHANGED_NEW_AREA")
 frame:RegisterEvent("QUEST_LOG_UPDATE")
 frame:RegisterEvent("PLAYER_LOGOUT")
+frame:RegisterEvent("CHAT_MSG_CHANNEL")
 
-frame:SetScript("OnEvent", function(_, event)
+frame:SetScript("OnEvent", function(_, event, arg1)
     if event == "PLAYER_LOGOUT" then
         snapshot("logout")
+    elseif event == "CHAT_MSG_CHANNEL" then
+        if type(arg1) == "string" and arg1:sub(1, 5) == "[HV:" and not flushPending then
+            flushPending = true
+            if C_Timer and C_Timer.After then
+                C_Timer.After(0.1, function()
+                    flushPending = false
+                    safe(LoggingChat, false)
+                    safe(LoggingChat, true)
+                end)
+            else
+                flushPending = false
+                safe(LoggingChat, false)
+                safe(LoggingChat, true)
+            end
+        end
     elseif event == "PLAYER_LOGIN" then
         scheduleSnapshot("login")
         if db().layout ~= 5 then
@@ -1079,10 +1488,17 @@ frame:SetScript("OnEvent", function(_, event)
             db().minimapHidden = false
         end
         HV.EnableChatLog()
+        HV.EnsureChannel()
+        local newCount = HV.SyncAnswers()
         makeMinimapButton()
         makePanel()
         if showBox and showBox.SetChecked then showBox:SetChecked(not db().minimapHidden) end
-        print(PREFIX .. "v" .. VERSION .. " loaded. Click the HermesVale minimap button or type /hv. HUD: " .. HUD_HOTKEY .. ".")
+        if db().reloadedForAnswer then
+            db().reloadedForAnswer = false
+            HV.TogglePanel(true)
+        end
+        local extra = newCount > 0 and (" (" .. newCount .. " new answer" .. (newCount == 1 and "" or "s") .. ")") or ""
+        print(PREFIX .. "v" .. VERSION .. " loaded" .. extra .. ". Click the HermesVale minimap button or type /hv. HUD: " .. HUD_HOTKEY .. ".")
     else
         scheduleSnapshot(event)
     end

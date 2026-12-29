@@ -300,6 +300,12 @@ bool parseAppConfig(const std::string& text, AppConfig& out, std::string& error)
             out.warcraftlogsUrl = value;
         } else if (key == "hud_hotkey") {
             out.hudHotkey = value;
+        } else if (key == "dock_enabled" || key == "dock") {
+            out.dockEnabled = parseBool(value, true);
+        } else if (key == "dock_offset_x") {
+            out.dockOffsetX = std::clamp(std::atoi(value.c_str()), -2000, 2000);
+        } else if (key == "dock_offset_y") {
+            out.dockOffsetY = std::clamp(std::atoi(value.c_str()), -2000, 2000);
         } else {
             out.warnings.push_back(where + "unknown key '" + key + "' ignored");
         }

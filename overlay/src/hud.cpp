@@ -22,7 +22,9 @@
 #include "bot_router.hpp"
 #include "setup_prompts.hpp"
 #include "combat_log.hpp"
+#include "answers_writer.hpp"
 #include "chat_bridge.hpp"
+#include "dock.hpp"
 #include "saved_vars.hpp"
 #include "watcher.hpp"
 #include "wow_lookup.hpp"
@@ -31,6 +33,7 @@
 #include "wow_process.hpp"
 #include <atomic>
 #include <iostream>
+#include <unordered_set>
 
 namespace fs = std::filesystem;
 
@@ -227,6 +230,7 @@ struct ChatEntry {
     std::string badge;
     std::string askPrompt;
     double pendingSince = 0.0;
+    bool fromGame = false;
 };
 
 // ---- App state -------------------------------------------------------------------
@@ -270,7 +274,31 @@ struct App {
     int expandedW = 560, expandedH = 660;
     bool running = true;
     bool watchWow = false;     // --watch-wow session
+    struct PendingGameAsk {
+        std::string tag;
+        std::string botId;
+        std::string botName;
+        std::string question;
+    };
+    std::unordered_map<std::uint64_t, PendingGameAsk> pendingGameAsks;
+    std::unordered_set<std::string> seenGameTags;
+    AnswersStore answersStore;
     bool visible = true;
+    bool dockEnabled = true;
+    int dockOffsetX = 0;
+    int dockOffsetY = 0;
+    bool dockPanelOpen = false;
+    NormalizedRect dockRect;
+    bool dockVisible = false;
+    ScreenRect dockLastRect;
+    double lastDockPoll = -10.0;
+    WowWindowInfo dockWow;
+    SDL_Window* dockWindow = nullptr;
+    ImGuiContext* mainImGui = nullptr;
+    ImGuiContext* dockImGui = nullptr;
+    ImFont* dockRegular = nullptr;
+    ImFont* dockBold = nullptr;
+    bool dockScrollToBottom = false;
     bool wowRunning = false;
     bool hideRequested = false;
 
@@ -388,23 +416,70 @@ void pollGameChat(App& app) {
     const std::vector<std::string> lines = app.chatLog->poll();
     const std::string own = app.hasSnapshot ? app.snapshot.name : std::string();
     for (const auto& line : lines) {
+        GameControl ctrl;
+        if (parseChatLogControl(line, own, ctrl)) {
+            switch (ctrl.kind) {
+                case GameControlKind::PanelOpen:
+                    app.dockPanelOpen = true;
+                    if (ctrl.dockRect.valid) app.dockRect = ctrl.dockRect;
+                    app.lastDockPoll = -10.0;
+                    std::cout << "dock: panel opened" << (ctrl.dockRect.valid ? " (rect updated)" : "") << std::endl;
+                    break;
+                case GameControlKind::PanelClose:
+                    app.dockPanelOpen = false;
+                    app.lastDockPoll = -10.0;
+                    std::cout << "dock: panel closed" << std::endl;
+                    break;
+                case GameControlKind::DockOn:
+                    app.dockEnabled = true;
+                    if (ctrl.dockRect.valid) app.dockRect = ctrl.dockRect;
+                    app.lastDockPoll = -10.0;
+                    std::cout << "dock: enabled" << std::endl;
+                    break;
+                case GameControlKind::DockOff:
+                    app.dockEnabled = false;
+                    app.lastDockPoll = -10.0;
+                    std::cout << "dock: disabled" << std::endl;
+                    break;
+                case GameControlKind::Nudge:
+                    app.dockOffsetX = ctrl.nudgeX;
+                    app.dockOffsetY = ctrl.nudgeY;
+                    app.lastDockPoll = -10.0;
+                    std::cout << "dock: nudge set to " << app.dockOffsetX << "," << app.dockOffsetY << std::endl;
+                    break;
+                case GameControlKind::None:
+                    break;
+            }
+            continue;
+        }
         GameQuestion q;
         if (!parseChatLogQuestion(line, own, q)) continue;
+        if (!q.tag.empty() && !app.seenGameTags.insert(q.tag).second) continue;
         const BotProfile& bot = botForGameQuestion(app, q.bot);
         const double nowSec = static_cast<double>(SDL_GetTicks64()) / 1000.0;
-        app.chat.push_back({ChatEntry::Who::User, "You (in game)", q.question, false, 0, {}, {}, 0.0});
+        app.chat.push_back({ChatEntry::Who::User, "You (in game)", q.question, false, 0, {}, {}, 0.0, true});
         const std::uint64_t id = app.worker->ask(bot, q.question, currentContext(app), app.lookupConfig(), app.config.discord);
-        app.chat.push_back({ChatEntry::Who::Bot, bot.name, "", true, id, {}, {}, nowSec});
+        app.pendingGameAsks[id] = App::PendingGameAsk{q.tag, bot.id, bot.name, q.question};
+        app.chat.push_back({ChatEntry::Who::Bot, bot.name, "", true, id, {}, {}, nowSec, true});
         app.scrollToBottom = true;
+        app.dockScrollToBottom = true;
         app.gameQuestionSeen = true;
-        app.showForGameQuestion = true;
-        std::cout << "chat-bridge: question from game -> " << bot.name << ": " << q.question << std::endl;
+        if (q.dockRect.valid) {
+            app.dockRect = q.dockRect;
+            app.dockPanelOpen = true;
+            app.lastDockPoll = -10.0;
+        }
+        if (!app.dockEnabled || !app.dockRect.valid) {
+            app.showForGameQuestion = true;
+        }
+        std::cout << "chat-bridge: question from game"
+                  << (q.tag.empty() ? "" : " [#" + q.tag + "]")
+                  << (q.dockRect.valid ? " [docked]" : "")
+                  << " -> " << bot.name << ": " << q.question << std::endl;
     }
 }
 
 void collectReplies(App& app) {
-    const std::size_t before = app.chat.size();
-    (void)before;
     std::vector<BotReply> replies;
     app.worker->collect(replies);
     for (const auto& r : replies) {
@@ -415,9 +490,35 @@ void collectReplies(App& app) {
                 if (!r.ok) e.who = ChatEntry::Who::Note;
                 if (e.speaker != "You")
                     std::cout << "chat-bridge: reply from " << e.speaker << ": " << r.text << std::endl;
+                app.scrollToBottom = true;
+                app.dockScrollToBottom = true;
+                break;
             }
         }
-        app.scrollToBottom = true;
+        const auto pit = app.pendingGameAsks.find(r.id);
+        if (pit != app.pendingGameAsks.end()) {
+            const App::PendingGameAsk meta = pit->second;
+            app.pendingGameAsks.erase(pit);
+            if (!app.foreverDir.empty()) {
+                AnswerRecord rec;
+                rec.tag = meta.tag;
+                rec.bot = meta.botId;
+                rec.botName = meta.botName;
+                rec.question = meta.question;
+                rec.answer = r.text;
+                rec.time = static_cast<std::int64_t>(std::time(nullptr));
+                app.answersStore.add(std::move(rec));
+                const fs::path ansPath = app.foreverDir / "Interface" / "AddOns" / "HermesVale" / "Answers.lua";
+                std::string err;
+                if (app.answersStore.save(ansPath, err)) {
+                    std::cout << "chat-bridge: wrote " << ansPath.string()
+                              << (meta.tag.empty() ? " (" : " (tag #" + meta.tag + ", ")
+                              << app.answersStore.records().size() << " stored)" << std::endl;
+                } else {
+                    std::cerr << "chat-bridge: failed to write Answers.lua: " << err << std::endl;
+                }
+            }
+        }
     }
 }
 
@@ -1026,6 +1127,87 @@ void activateX11Window(SDL_Window* win) {
 #endif
 }
 
+void drawDockFrame(App& app, ImFont* bold, double nowSeconds) {
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(vp->WorkPos);
+    ImGui::SetNextWindowSize(vp->WorkSize);
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.05f, 0.06f, 0.09f, 0.80f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f, 8.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 4.0f);
+    ImGui::Begin("##docked_answers", nullptr,
+                 ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
+                     ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoInputs);
+
+    // Compact WoW-chat-style header line.
+    const bool busy = app.worker && app.worker->busy();
+    std::string activeSpeaker = app.bot().name;
+    for (auto it = app.chat.rbegin(); it != app.chat.rend(); ++it) {
+        if (it->fromGame && it->who == ChatEntry::Who::Bot) {
+            activeSpeaker = it->speaker;
+            break;
+        }
+    }
+    if (bold) ImGui::PushFont(bold);
+    ImGui::TextColored(ImVec4(0.85f, 0.65f, 0.34f, 1.0f), "%s", activeSpeaker.c_str());
+    if (bold) ImGui::PopFont();
+    ImGui::SameLine();
+    if (busy) {
+        static const char* kDots[] = {".", "..", "..."};
+        const int idx = static_cast<int>(nowSeconds * 2.5) % 3;
+        ImGui::TextColored(ImVec4(0.75f, 0.72f, 0.65f, 0.90f), " thinking%s", kDots[idx]);
+    } else {
+        ImGui::TextColored(ImVec4(0.55f, 0.78f, 0.58f, 0.85f), " live");
+    }
+    ImGui::Separator();
+
+    ImGui::BeginChild("##dock_scroll", ImVec2(0, 0), false, ImGuiWindowFlags_NoInputs);
+    ImGui::PushTextWrapPos(0.0f);
+    int shown = 0;
+    for (const auto& e : app.chat) {
+        if (!e.fromGame) continue;
+        ++shown;
+        if (e.who == ChatEntry::Who::User) {
+            ImGui::TextColored(ImVec4(0.82f, 0.69f, 0.44f, 0.95f), "You: %s", e.text.c_str());
+        } else if (e.pending) {
+            const int secs = std::max(0, static_cast<int>(nowSeconds - e.pendingSince));
+            ImGui::TextColored(ImVec4(0.78f, 0.75f, 0.70f, 0.90f), "%s: Waiting for reply (%ds)...",
+                               e.speaker.c_str(), secs);
+            ImGui::Spacing();
+        } else {
+            const ImVec4 colText = (e.who == ChatEntry::Who::Note)
+                                       ? ImVec4(0.95f, 0.55f, 0.45f, 0.95f)
+                                       : ImVec4(0.95f, 0.93f, 0.89f, 0.98f);
+            ImGui::TextColored(colText, "%s", e.text.c_str());
+            ImGui::Spacing();
+        }
+    }
+    if (shown == 0) {
+        const auto& recs = app.answersStore.records();
+        const std::size_t start = recs.size() > 3 ? recs.size() - 3 : 0;
+        for (std::size_t i = start; i < recs.size(); ++i) {
+            const auto& r = recs[i];
+            ImGui::TextColored(ImVec4(0.82f, 0.69f, 0.44f, 0.95f), "You: %s", r.question.c_str());
+            ImGui::TextColored(ImVec4(0.95f, 0.93f, 0.89f, 0.98f), "%s", r.answer.c_str());
+            ImGui::Spacing();
+        }
+    }
+    ImGui::PopTextWrapPos();
+    if (app.dockScrollToBottom) {
+        ImGui::SetScrollHereY(1.0f);
+        app.dockScrollToBottom = false;
+    }
+    ImGui::EndChild();
+
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const ImVec2 wp = ImGui::GetWindowPos();
+    dl->AddRect(wp, ImVec2(wp.x + ImGui::GetWindowWidth() - 1, wp.y + ImGui::GetWindowHeight() - 1),
+                IM_COL32(216, 166, 87, 95), 4.0f, 0, 1.0f);
+    ImGui::End();
+    ImGui::PopStyleVar(2);
+    ImGui::PopStyleColor();
+}
+
+
 void drawFrame(App& app, ImFont* bold, double nowSeconds) {
     const ImGuiViewport* vp = ImGui::GetMainViewport();
     ImGui::SetNextWindowPos(vp->WorkPos);
@@ -1164,7 +1346,8 @@ int runHud(const HudOptions& opts) {
     SDL_GL_SetSwapInterval(1);
 
     IMGUI_CHECKVERSION();
-    ImGui::CreateContext();
+    app.mainImGui = ImGui::CreateContext();
+    ImGui::SetCurrentContext(app.mainImGui);
     ImGuiIO& io = ImGui::GetIO();
     io.IniFilename = nullptr;
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
@@ -1184,6 +1367,34 @@ int runHud(const HudOptions& opts) {
 
     ImGui_ImplSDL2_InitForOpenGL(app.window, gl);
     ImGui_ImplOpenGL3_Init("#version 130");
+
+    // Second borderless, always-on-top, click-through window for docked answers.
+    const Uint32 dockFlags = SDL_WINDOW_OPENGL | SDL_WINDOW_BORDERLESS | SDL_WINDOW_ALWAYS_ON_TOP |
+                             SDL_WINDOW_SKIP_TASKBAR | SDL_WINDOW_HIDDEN;
+    app.dockWindow = SDL_CreateWindow("HermesVale Dock", 0, 0, 320, 180, dockFlags);
+    if (app.dockWindow) {
+        makeWindowClickThrough(app.dockWindow);
+        SDL_SetWindowOpacity(app.dockWindow, 0.88f);
+        SDL_GL_MakeCurrent(app.dockWindow, gl);
+        app.dockImGui = ImGui::CreateContext();
+        ImGui::SetCurrentContext(app.dockImGui);
+        ImGuiIO& dio = ImGui::GetIO();
+        dio.IniFilename = nullptr;
+        {
+            const std::string fr = findFont(false);
+            const std::string fb = findFont(true);
+            ImFontConfig fc;
+            fc.OversampleH = 2;
+            if (!fr.empty()) app.dockRegular = dio.Fonts->AddFontFromFileTTF(fr.c_str(), 14.5f, &fc);
+            if (!app.dockRegular) app.dockRegular = dio.Fonts->AddFontDefault();
+            if (!fb.empty()) app.dockBold = dio.Fonts->AddFontFromFileTTF(fb.c_str(), 15.0f, &fc);
+            if (!app.dockBold) app.dockBold = app.dockRegular;
+        }
+        ImGui_ImplSDL2_InitForOpenGL(app.dockWindow, gl);
+        ImGui_ImplOpenGL3_Init("#version 130");
+        SDL_GL_MakeCurrent(app.window, gl);
+        ImGui::SetCurrentContext(app.mainImGui);
+    }
 
     app.worker = std::make_unique<BotWorker>();
     refreshSources(app, true, 0.0);
@@ -1251,6 +1462,7 @@ int runHud(const HudOptions& opts) {
             app.focusInput = true;
         } else {
             SDL_HideWindow(app.window);
+            restoreX11FocusIfNone(app.window);
         }
         std::cout << "hud: " << (show ? "shown" : "hidden") << std::endl;
     };
@@ -1342,8 +1554,65 @@ int runHud(const HudOptions& opts) {
             lastOpacity = app.opacity;
         }
 
+        // Update docked click-through answer box over the in-game panel.
+        if (app.dockWindow) {
+            const bool hasDockedContent = app.gameQuestionSeen || !app.answersStore.records().empty();
+            const bool wantDock = app.dockEnabled && app.dockPanelOpen && app.dockRect.valid &&
+                                  hasDockedContent && !app.visible;
+            if (wantDock || app.dockVisible) {
+                if (elapsed - app.lastDockPoll >= 0.20) {
+                    app.lastDockPoll = elapsed;
+                    app.dockWow = queryWowWindow(nativeWindowId(app.window), nativeWindowId(app.dockWindow));
+                }
+            }
+            const bool shouldShowDock = wantDock && app.dockWow.found && app.dockWow.visible && app.dockWow.focused;
+            if (shouldShowDock) {
+                const ScreenRect r = computeDockedRect(app.dockWow.client, app.dockRect,
+                                                       app.dockOffsetX, app.dockOffsetY);
+                if (r.valid()) {
+                    if (!app.dockVisible || r != app.dockLastRect) {
+                        SDL_SetWindowPosition(app.dockWindow, r.x, r.y);
+                        SDL_SetWindowSize(app.dockWindow, r.w, r.h);
+                        app.dockLastRect = r;
+                    }
+                    if (!app.dockVisible) {
+                        SDL_ShowWindow(app.dockWindow);
+                        makeWindowClickThrough(app.dockWindow);
+                        app.dockVisible = true;
+                        std::cout << "dock: shown at " << r.x << "," << r.y
+                                  << " " << r.w << "x" << r.h << std::endl;
+                    }
+                }
+            } else if (app.dockVisible) {
+                SDL_HideWindow(app.dockWindow);
+                app.dockVisible = false;
+                std::cout << "dock: hidden" << std::endl;
+            }
+
+            if (app.dockVisible && app.dockImGui) {
+                SDL_GL_MakeCurrent(app.dockWindow, gl);
+                ImGui::SetCurrentContext(app.dockImGui);
+                ImGui_ImplOpenGL3_NewFrame();
+                ImGui_ImplSDL2_NewFrame();
+                ImGui::NewFrame();
+                drawDockFrame(app, app.dockBold, elapsed);
+                ImGui::Render();
+                int ddw, ddh;
+                SDL_GL_GetDrawableSize(app.dockWindow, &ddw, &ddh);
+                glViewport(0, 0, ddw, ddh);
+                glClearColor(0, 0, 0, 0);
+                glClear(GL_COLOR_BUFFER_BIT);
+                ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+                SDL_GL_SwapWindow(app.dockWindow);
+                SDL_GL_MakeCurrent(app.window, gl);
+                ImGui::SetCurrentContext(app.mainImGui);
+            }
+        }
+
         if (!app.visible) continue;
 
+        SDL_GL_MakeCurrent(app.window, gl);
+        ImGui::SetCurrentContext(app.mainImGui);
         ImGui_ImplOpenGL3_NewFrame();
         ImGui_ImplSDL2_NewFrame();
         ImGui::NewFrame();
@@ -1363,9 +1632,23 @@ int runHud(const HudOptions& opts) {
     hotkeys.stop();
     toggleServer.stop();
     app.worker.reset();
+    if (app.dockImGui) {
+        SDL_GL_MakeCurrent(app.dockWindow, gl);
+        ImGui::SetCurrentContext(app.dockImGui);
+        ImGui_ImplOpenGL3_Shutdown();
+        ImGui_ImplSDL2_Shutdown();
+        ImGui::DestroyContext(app.dockImGui);
+        app.dockImGui = nullptr;
+    }
+    if (app.dockWindow) {
+        SDL_DestroyWindow(app.dockWindow);
+        app.dockWindow = nullptr;
+    }
+    SDL_GL_MakeCurrent(app.window, gl);
+    ImGui::SetCurrentContext(app.mainImGui);
     ImGui_ImplOpenGL3_Shutdown();
     ImGui_ImplSDL2_Shutdown();
-    ImGui::DestroyContext();
+    ImGui::DestroyContext(app.mainImGui);
     SDL_GL_DeleteContext(gl);
     SDL_DestroyWindow(app.window);
     SDL_Quit();
