@@ -8,8 +8,8 @@ A lean, read-only **World of Warcraft: Forever** companion addon and desktop HUD
 
 - **Direct localhost wiring (`kind = hermes_local`)**: Talks straight to your local Hermes Agent Gateway API (`http://127.0.0.1:8642/p/<profile>/v1/chat/completions`) with your agent's full `SOUL.md`, memory, skills, tools, and session continuity (`X-Hermes-Session-Id`) — no Discord round-trip or external API fees. Also supports `hermes chat -Q --oneshot` CLI mode if you don't run the gateway API.
 - **Discord fallback (`kind = discord`)**: Posts tagged `[HV#<6hex>]` questions with your character, zone, quest log, and QuestData/Wowhead references to a configured Discord channel and watches for your Hermes bot's reply.
-- **Clean coexistence with BlackGrok Mountain**: Distinct addon folder (`HermesVale`), SavedVariables (`HermesValeDB`), slash commands (`/hv`, `/hermesvale`), chat-log tag (`[HV:<bot>]`), Discord tag (`[HV#<6hex>]`), minimap ring position, default hotkey (`Ctrl+Shift+H`), and config directory (`~/.config/hermesvale` / `%APPDATA%\HermesVale`).
-- **Strictly read-only**: Never automates gameplay, sends inputs, or reads WoW memory. Uses only SavedVariables, a private chat channel logged to `Logs/WoWChatLog.txt`, and `Answers.lua` loaded on `/reload`.
+- **Clean coexistence with BlackGrok Mountain**: Distinct addon folder (`HermesVale`), SavedVariables (`HermesValeDB`), slash commands (`/hv`, `/hermesvale`), pixel-strip bot index, Discord tag (`[HV#<6hex>]`), minimap ring position, default hotkey (`Ctrl+Shift+H`), and config directory (`~/.config/hermesvale` / `%APPDATA%\HermesVale`).
+- **Strictly read-only**: Never automates gameplay, sends inputs, or reads WoW memory. The addon only writes its own SavedVariables and paints a pixel strip on screen; the HUD only reads that strip and the SavedVariables. No input is sent to the game.
 
 ## Quick Start
 
@@ -68,18 +68,18 @@ Press **`Ctrl+Shift+H`**. The HUD expands if it was collapsed and puts the curso
 
 With docked mode on (the default), replies appear directly over the in-game `/hv` panel's results area in close to real time, so you don't need `/reload` to read them:
 
-- Each outbound question carries the panel's resolution-independent results rectangle inside the `[HV:<bot>#<6hex>@x,y,w,h]` tag. Moving or resizing the panel updates the rectangle on the next send, without extra chat messages.
+- Each outbound question carries the panel's resolution-independent results rectangle in the pixel-strip frame. Opening, moving, or resizing the panel paints the rectangle again, so the box stays aligned.
 - The HUD finds the WoW client window (X11 / Wine on Linux, Win32 on Windows) and draws a borderless, always-on-top, click-through answer box styled like WoW chat over the panel's results area.
-- The docked box hides whenever WoW loses focus, is minimized, or the `/hv` panel closes (`[HV:panel=close]`).
-- Adjust alignment with `/hv dock nudge <x> <y>` (or `dock_offset_x` / `dock_offset_y` in `config.ini`), and toggle it with `/hv dock on|off` (or `dock_enabled = true|false`). The **Get answer** button stays available as a backup.
+- The docked box hides whenever WoW loses focus, is minimized, or the `/hv` panel closes (a panel-close frame on the strip).
+- Adjust alignment with `/hv dock nudge <x> <y>` (or `dock_offset_x` / `dock_offset_y` in `config.ini`), and toggle it with `/hv dock on|off` (or `dock_enabled = true|false`).
 
-### Asking from inside the game (v0.2.0)
+### Asking from inside the game (pixel bridge, v0.3.0)
 
-You can ask your Hermes bot from the in-game `/hv` panel without leaving WoW:
+You can ask your Hermes bot from the in-game `/hv` panel without leaving WoW. Nothing goes through chat, and nothing needs a `/reload`:
 
-1. **Outbound (game to HUD):** Pressing Enter in the panel, or typing `/hv ask <question>`, joins a private per-character custom chat channel (`hv<8hex>`, passworded and hidden from your chat tabs), posts `[HV:<bot>#<6hex>] <question>`, and toggles `LoggingChat(false)` / `LoggingChat(true)` to flush `Logs/WoWChatLog.txt` to disk. The HUD reads your own character's lines, ignores `[BGM:...]` lines from BlackGrok Mountain, matches replies by tag, and forwards the question to the selected bot.
-2. **Inbound (HUD to game):** When the bot replies, the HUD shows the answer on the overlay and atomically writes the latest answers to `Interface/AddOns/HermesVale/Answers.lua`. `--install-addon --force` keeps existing answers.
-3. **Reload:** WoW only reads addon Lua files at login or `/reload`. While a question is pending, a **Get answer** button appears in the panel footer; clicking it calls `ReloadUI()` and reopens the panel with new answers marked `[NEW]`. For instant answers with no reload, use the docked box, or press `Ctrl+Shift+H` and ask on the HUD.
+1. **Outbound (game to HUD):** Pressing Enter in the panel, or typing `/hv ask <question>`, makes the addon paint a thin strip of solid colour cells along the top edge of the screen. Each cell is one of eight colours and carries 3 bits. The question, the selected bot, a sequence number, a checksum, and the panel's results rectangle are encoded into those cells, a page at a time, and the pages repeat once so a missed poll still lands. Panel open/close and `/hv dock` commands use the same strip.
+2. **Reading (HUD):** The HUD finds the WoW client window and passively reads that band of pixels from the screen, then decodes and checks the frame. It only reads pixels: it never sends input to the game, never types, and never reloads the UI.
+3. **Answer:** The HUD sends the question, with your character, race, faction, zone and quests, to the selected bot, and draws the reply in the docked click-through box over the panel's results area (and in the HUD itself).
 
 Drag the grip in the panel's bottom-right corner to resize it between 320x250 and 800x760. Its size and position are saved per account, and the result rows reflow to fit.
 

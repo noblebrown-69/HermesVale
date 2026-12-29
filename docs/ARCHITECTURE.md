@@ -52,6 +52,16 @@ Three read-only sources, merged into one context snapshot for the bot:
 
 No source reads game memory, injects code, or sends input.
 
+## 2a. Questions from the game: the pixel bridge
+
+WoW Forever stopped writing `Logs/WoWChatLog.txt`, so questions no longer travel through a chat channel or the chat log, and answers are no longer delivered through `Answers.lua` and a `/reload`.
+
+1. **Addon paints.** When the player presses Enter in the in-game `/hv` panel, or types `/hv ask <question>`, the addon draws a strip of solid colour cells along the top edge of the screen. Each cell is one of eight colours (3 bits). The frame carries a calibration preamble, the message type, a sequence number, the bot index, page numbers, the payload, and a CRC-16. A question payload holds the panel's results rectangle and the question text. Panel open/close, dock on/off, and dock nudge are frames on the same strip. Long questions are split into pages, and each page run is repeated once.
+2. **HUD reads.** The HUD finds the WoW window and passively captures the top band of the screen, decodes the cells, and verifies the checksum. It only reads pixels: no input injection, no typing, no reload, and no chat.
+3. **Answer overlay.** The HUD sends the question with the context snapshot to the selected bot and draws the reply in a borderless, always-on-top, click-through box docked over the in-game panel's results area, and in the HUD itself.
+
+The addon snapshot also records the character's race and sex, which the HUD adds to the context and to the `[HermesVale in-game HUD ...]` header sent to local Hermes bots.
+
 ## 3. Companion Lua addon
 
 `addon/HermesVale/`, `## Interface: 16001`.
