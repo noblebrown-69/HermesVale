@@ -2,7 +2,7 @@
 
 A lean, read-only **World of Warcraft: Forever** companion addon and desktop HUD wired directly to your local **Hermes Agent** (with Discord as an optional fallback). Sister project to [BlackGrok Mountain](https://github.com/noblebrown-69/BlackGrok-Mountain) — designed to sit cleanly alongside it in the same WoW client with zero collisions.
 
-> **Status: v0.3.0.** Questions leave the game through a pixel strip the HUD reads from the WoW window, because WoW Forever stopped writing the chat log. The chat-channel send path, the **Get answer** button, and `ReloadUI()` are gone. The opacity slider fades only backgrounds; a separate **Text** slider (60-100%, default 100, `text_brightness` in `config.ini`) sets text brightness, and text keeps a light dark shadow. Answers still appear in the docked click-through box over the in-game panel.
+> **Status: v0.3.1.** Every question sent to a local Hermes bot now starts with a `[HermesVale in-game HUD ...]` header, so the bot knows it is answering the in-game overlay; set `player_name` (or a verbatim `header`) in `config.ini` to personalize it. v0.3.0: Questions leave the game through a pixel strip the HUD reads from the WoW window, because WoW Forever stopped writing the chat log. The chat-channel send path, the **Get answer** button, and `ReloadUI()` are gone. The opacity slider fades only backgrounds; a separate **Text** slider (60-100%, default 100, `text_brightness` in `config.ini`) sets text brightness, and text keeps a light dark shadow. Answers still appear in the docked click-through box over the in-game panel.
 
 ## Why HermesVale?
 

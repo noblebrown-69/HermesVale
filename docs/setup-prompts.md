@@ -36,3 +36,26 @@ Add to your Hermes Agent's `SOUL.md` or paste once in chat:
 ```text
 When you answer a HermesVale WoW Forever question: keep it to 2-4 sentences so it fits cleanly on my overlay; use the character, zone, and quest context I send; only cite coordinates that are in the attached references or that you know for certain; never invent coordinates; and never claim to play the game for me.
 ```
+
+---
+
+## 4. Optional: recognize HermesVale questions and answer in character
+
+Every question HermesVale sends to a local Hermes bot starts with a header line:
+
+```text
+[HermesVale in-game HUD — <player_name> is playing the character <name> (<class>, <faction>) in WoW Forever. Reply for a small in-game overlay.]
+```
+
+Add a section like this to your Hermes profile's `SOUL.md` (replace `<BOT_NAME>`), then restart the gateway so it reloads:
+
+```text
+## HermesVale in-game HUD
+HermesVale is a desktop overlay plus WoW addon that sends my in-game questions to you.
+A user message that begins with [HermesVale comes from me while I am playing.
+For those messages only: answer in 2-4 sentences, never invent coordinates, and you may
+answer in a character voice if I ask for one.
+On Discord and everywhere else, stay <BOT_NAME>; do not carry the in-game voice outside HermesVale.
+```
+
+To give the bot a persona for HermesVale only, you can instead (or additionally) set `persona = ...` in that bot's `[bot.<id>]` section of `config.ini`; it is sent as the system message with each HUD question.

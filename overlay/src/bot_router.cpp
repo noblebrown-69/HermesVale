@@ -250,6 +250,8 @@ bool parseAppConfig(const std::string& text, AppConfig& out, std::string& error)
             else if (key == "auth_header") section->authHeader = value;
             else if (key == "timeout") section->timeoutSeconds = std::max(1, std::atoi(value.c_str()));
             else if (key == "persona" || key == "system" || key == "system_prompt") section->persona = value;
+            else if (key == "player_name" || key == "player") section->playerName = value;
+            else if (key == "header") section->header = value;
             else if (key == "discord_user_id" || key == "user_id" || key == "bot_id") {
                 section->discordUserId = extractDiscordUserId(value);
                 if (section->discordUserId.empty()) section->discordUserId = value;
@@ -287,6 +289,10 @@ bool parseAppConfig(const std::string& text, AppConfig& out, std::string& error)
             if (o > 0.0f) out.opacity = std::clamp(o > 1.0f ? o / 100.0f : o, 0.20f, 1.0f);
         } else if (key == "active_bot" || key == "default_bot" || key == "bot") {
             out.activeBot = value;
+        } else if (key == "player_name" || key == "player") {
+            out.playerName = value;
+        } else if (key == "header") {
+            out.header = value;
         } else if (key == "wow_root") {
             out.wowRoot = value;
         } else if (key == "watch_mode") {
@@ -367,8 +373,68 @@ std::string resolveHermesEndpoint(const BotProfile& bot) {
 
 namespace {
 
-std::string buildHermesUserPrompt(const std::string& question, const std::string& contextBlock) {
-    std::string p;
+// Reads "Character: <name>[-<realm>], level <n> <class> (<faction>)" out of a context block.
+struct CharacterLine { std::string name, klass, faction; };
+
+CharacterLine parseCharacterLine(const std::string& block) {
+    CharacterLine c;
+    const std::string marker = "[WoW Forever context]\nCharacter: ";
+    const auto at = block.find(marker);
+    if (at == std::string::npos) return c;
+    const auto start = at + marker.size();
+    auto end = block.find('\n', start);
+    if (end == std::string::npos) end = block.size();
+    const std::string line = block.substr(start, end - start);
+    if (line.rfind("no addon snapshot", 0) == 0) return c;
+    const auto comma = line.find(',');
+    std::string who = trim(line.substr(0, comma));
+    const auto dash = who.find('-');
+    if (dash != std::string::npos) who = who.substr(0, dash);
+    if (who == "?") who.clear();
+    c.name = who;
+    if (comma == std::string::npos) return c;
+    std::string rest = trim(line.substr(comma + 1));
+    if (rest.rfind("level ", 0) == 0) {
+        rest = rest.substr(6);
+        const auto sp = rest.find(' ');
+        rest = sp == std::string::npos ? std::string() : trim(rest.substr(sp + 1));
+    }
+    const auto paren = rest.rfind(" (");
+    if (paren != std::string::npos && !rest.empty() && rest.back() == ')') {
+        c.faction = trim(rest.substr(paren + 2, rest.size() - paren - 3));
+        rest = trim(rest.substr(0, paren));
+    }
+    c.klass = rest;
+    return c;
+}
+
+// First line of every Hermes message, so the bot knows it is talking to the in-game HUD.
+std::string buildHermesHeader(const BotProfile& bot, const std::string& contextBlock) {
+    if (!bot.header.empty()) return bot.header;
+    const CharacterLine c = parseCharacterLine(contextBlock);
+    const std::string player = bot.playerName.empty() ? std::string("the player") : bot.playerName;
+    std::string h = "[HermesVale in-game HUD \xe2\x80\x94 ";
+    if (!c.name.empty()) {
+        h += player + " is playing the character " + c.name;
+        if (!c.klass.empty() || !c.faction.empty()) {
+            h += " (";
+            if (!c.klass.empty()) h += c.klass;
+            if (!c.klass.empty() && !c.faction.empty()) h += ", ";
+            if (!c.faction.empty()) h += c.faction;
+            h += ")";
+        }
+    } else if (!bot.playerName.empty()) {
+        h += player + " is playing";
+    } else {
+        h += "a question from the player";
+    }
+    h += " in WoW Forever. Reply for a small in-game overlay.]";
+    return h;
+}
+
+std::string buildHermesUserPrompt(const BotProfile& bot, const std::string& question,
+                                 const std::string& contextBlock) {
+    std::string p = buildHermesHeader(bot, contextBlock) + "\n\n";
     if (!contextBlock.empty()) {
         p += "[WoW Forever context]\n" + contextBlock + "\n\n";
     }
@@ -461,6 +527,10 @@ bool callHermesCli(const BotProfile& bot, const std::string& prompt,
 }  // namespace
 
 void finalizeConfig(AppConfig& cfg) {
+    for (auto& b : cfg.bots) {
+        if (b.playerName.empty()) b.playerName = cfg.playerName;
+        if (b.header.empty()) b.header = cfg.header;
+    }
     const bool haveDemo = std::any_of(cfg.bots.begin(), cfg.bots.end(),
                                       [](const BotProfile& b) { return b.kind == BotKind::Demo; });
     if (!haveDemo) {
@@ -845,7 +915,7 @@ std::string buildRequestBody(const BotProfile& bot, const std::string& question,
         if (!bot.persona.empty()) {
             o += "{\"role\":\"system\",\"content\":\"" + jsonEscape(bot.persona) + "\"},";
         }
-        o += "{\"role\":\"user\",\"content\":\"" + jsonEscape(buildHermesUserPrompt(question, contextBlock)) + "\"}";
+        o += "{\"role\":\"user\",\"content\":\"" + jsonEscape(buildHermesUserPrompt(bot, question, contextBlock)) + "\"}";
         o += "],\"stream\":false}";
         return o;
     }
@@ -1040,7 +1110,7 @@ void BotWorker::run() {
                 }
             } else if (!job.bot.cliPath.empty()) {
                 std::string cliOut, cliErr;
-                if (callHermesCli(job.bot, buildHermesUserPrompt(job.question, enrichedCtx), cliOut, cliErr)) {
+                if (callHermesCli(job.bot, buildHermesUserPrompt(job.bot, job.question, enrichedCtx), cliOut, cliErr)) {
                     reply.ok = true;
                     reply.text = std::move(cliOut);
                 } else {

@@ -41,6 +41,8 @@ struct BotProfile {
     std::string authHeader;    // default: Authorization: Bearer <key>
     int timeoutSeconds = 60;
     std::string persona;       // system prompt for this bot (persona = ... in config.ini)
+    std::string playerName;    // optional name of the human player, used in the HermesVale header
+    std::string header;        // optional verbatim header line; overrides the generated one
     std::string discordUserId;    // Discord bot user ID (digits) for kind = discord
     std::string discordMention;   // optional explicit mention (<@ID> or <@&ROLE_ID>)
     std::string discordChannelId; // optional per-bot channel override
@@ -49,6 +51,8 @@ struct BotProfile {
 struct AppConfig {
     std::vector<BotProfile> bots;
     std::string activeBot;     // id
+    std::string playerName;    // global player_name, copied to bots that don't set their own
+    std::string header;        // global header, copied to bots that don't set their own
     float opacity = 0.90f;
     float textBrightness = 1.0f;
     std::string wowRoot;

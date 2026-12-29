@@ -461,6 +461,46 @@ int selfTest(const std::string& wowRoot, const std::string& configPath, const fs
                   hbody.find("Where is Mankrik?") != std::string::npos,
               "hermes_local request body carries model, context, and question");
 
+        // HermesVale header: tells the bot the message comes from the in-game HUD
+        {
+            const std::string dash = "\xe2\x80\x94";
+            const std::string userStart = "\"role\":\"user\",\"content\":\"";
+            const auto leads = [&](const std::string& body, const std::string& header) {
+                const auto at = body.find(userStart);
+                return at != std::string::npos && body.compare(at + userStart.size(), header.size(), header) == 0;
+            };
+            check(leads(hbody, "[HermesVale in-game HUD " + dash +
+                                   " a question from the player in WoW Forever. Reply for a small in-game overlay.]\\n\\n"),
+                  "hermes header: generic wording leads the user message when no snapshot or player_name");
+            hv::GameContext hc2;
+            const hv::SnapshotResult hs = hv::parseSavedVariables(
+                "HermesValeDB = {[\"character\"] = {[\"name\"] = \"Tharok\", [\"realm\"] = \"Realm\", "
+                "[\"class\"] = \"Warrior\", [\"faction\"] = \"Alliance\", [\"level\"] = 24}}");
+            hc2.hasSnapshot = hs.ok;
+            hc2.snapshot = hs.snapshot;
+            const std::string snapBlock = hv::buildContextBlock(hc2);
+            hv::AppConfig pc;
+            std::string perr;
+            hv::parseAppConfig("player_name = Pat\n[bot.igrushka]\nkind = hermes_local\n", pc, perr);
+            hv::finalizeConfig(pc);
+            check(pc.playerName == "Pat" && pc.bots[0].playerName == "Pat" &&
+                      leads(hv::buildRequestBody(pc.bots[0], "hi", snapBlock),
+                            "[HermesVale in-game HUD " + dash + " Pat is playing the character Tharok (Warrior, Alliance) "
+                            "in WoW Forever. Reply for a small in-game overlay.]\\n\\n"),
+                  "hermes header: global player_name plus character, class, faction from the snapshot");
+            check(hv::buildRequestBody(hc.bots[0], "hi", snapBlock).find(
+                        dash + " the player is playing the character Tharok (Warrior, Alliance)") != std::string::npos,
+                  "hermes header: snapshot without player_name says 'the player'");
+            hv::AppConfig oc;
+            hv::parseAppConfig("player_name = Pat\nheader = [HermesVale custom]\n[bot.igrushka]\nkind = hermes_local\n"
+                               "[bot.other]\nkind = hermes_local\nheader = [HermesVale other]\nplayer_name = Sam\n", oc, perr);
+            hv::finalizeConfig(oc);
+            check(leads(hv::buildRequestBody(oc.bots[0], "hi", snapBlock), "[HermesVale custom]\\n\\n") &&
+                      leads(hv::buildRequestBody(oc.bots[1], "hi", snapBlock), "[HermesVale other]\\n\\n") &&
+                      oc.bots[1].playerName == "Sam",
+                  "hermes header: custom header overrides, per-bot header wins over global");
+        }
+
         // chat-log bridge parser (including BGM coexistence check)
         hv::GameQuestion q;
         check(hv::parseChatLogQuestion("12/28 17:40:01.123  To |Hplayer:Oda|h[Oda]|h: [HV:igrushka] Is this working?", "Oda", q) &&
