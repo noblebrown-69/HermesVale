@@ -78,6 +78,10 @@ live state (7) ┘   (overlay/src/combat_insight)   ├─> insights ───�
 - **Journal.** The Markdown is itself the stored state, one self-describing fact per line so line-based search works. A bookmark prevents double counting on replay. Writes go through a temporary file and a rename.
 - **Debrief.** For `hermes_local` bots only, at most once per session, with lookups skipped. The journal records how far it has debriefed, so a restart does not repeat it. `BotWorker` checks the reply against the facts captured when the debrief was built and sends at most one correction. The persona and voice rules are omitted for debriefs.
 
+## 2c. Quest data pipeline
+
+Since v0.5.2 the addon records each quest's `questID`, in the SavedVariables snapshot and in the live `Q|<questID>|...` pixel pages, and the HUD writes it after the quest title in the context block (`- Lost in Battle [#4921]`). The Hermes profile looks the quest up in its own local Questie Forever index, by id first and then by name; the HUD performs no quest lookup. The profile's quest updater keeps that index current when the game client or QuestieDB changes. The updater lives in the Hermes bot template ([hermesvale-jaina](https://github.com/noblebrown-69/hermesvale-jaina)), because the profile owns the index and the HUD should not run Python. The automatic Wowhead Classic lookup was removed in v0.5.2, since Classic pages can differ from WoW Forever. Details: [QUEST-DATA.md](QUEST-DATA.md).
+
 ## 3. Companion Lua addon
 
 `addon/HermesVale/`, `## Interface: 16001`.
@@ -103,7 +107,7 @@ live state (7) ┘   (overlay/src/combat_insight)   ├─> insights ───�
   context snapshot (character, zone, quests, recent combat events, optional
   screenshot).
 - **External lookups** the bot side may use:
-  - Wowhead guides and quest/NPC pages.
+  - Quest details from the profile's own local quest index, matched by the `[#id]` the HUD sends (see section 2c).
   - Warcraft Logs and Armory character data.
   - WoW Forever shared-market Auction House data from player-scanned trackers,
     plus the user's own Auctionator/AHDB scans.

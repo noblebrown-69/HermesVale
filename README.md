@@ -83,6 +83,14 @@ You can ask your Hermes bot from the in-game `/hv` panel without leaving WoW. No
 
 Drag the grip in the panel's bottom-right corner to resize it between 320x250 and 800x760. Its size and position are saved per account, and the result rows reflow to fit.
 
+## Quest data
+
+Since v0.5.2, each quest in the context sent with a question carries its id, for example `- Lost in Battle [#4921]`. The addon records the `questID` of every quest in the log, and the HUD adds it after the quest title. A Hermes profile such as [hermesvale-jaina](https://github.com/noblebrown-69/hermesvale-jaina) looks the id up in its local Questie Forever index, by id first and then by name, and that profile's quest updater keeps the index current after game patches. The HUD itself does no quest lookups.
+
+The automatic Wowhead Classic lookup was removed in v0.5.2, because Classic pages can describe different quests and ids than WoW Forever. The manual `/quest` and `/wowhead` commands give Wowhead Forever links.
+
+See [docs/QUEST-DATA.md](docs/QUEST-DATA.md) for the full pipeline.
+
 ## Combat Intelligence (v0.4.0)
 
 HermesVale learns from your sessions in two ways: a factual journal, and lessons your Hermes bot saves to its own memory.

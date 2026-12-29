@@ -5,7 +5,7 @@
 #
 # SINCE   start time: "YYYY-MM-DD", "YYYY-MM-DD HH:MM[:SS]", "YYYY-MM-DDTHH:MM",
 #         epoch seconds, or relative "-90m", "-6h", "-2d". Default: 24 hours ago.
-#         Times without a zone are local time (America/Phoenix on Aegis).
+#         Times without a zone are local time.
 # --all   include every session in the profile (tests, GUI chats). Default: only
 #         sessions whose id starts with "hermesvale", i.e. the HermesVale HUD.
 # --session ID   only this session id.
@@ -15,7 +15,7 @@
 # Output goes to stdout only. It contains personal chat, so do not commit it.
 set -eu
 
-DB=${JAINA_STATE_DB:-/home/franklin/.hermes/profiles/jaina/state.db}
+DB=${JAINA_STATE_DB:-$HOME/.hermes/profiles/jaina/state.db}
 SINCE=""
 ALL=0
 SESSION=""
