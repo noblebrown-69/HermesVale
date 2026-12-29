@@ -1,0 +1,11 @@
+## Interface: 16001
+## Title: HermesVale
+## Notes: Companion addon for the HermesVale overlay. Ask your local Hermes Agent from the in-game panel; the answer shows on the HUD.
+## Author: noblebrown-69
+## Version: 0.1.0
+## X-License: MIT
+## SavedVariables: HermesValeDB
+
+QuestData.lua
+BotList.lua
+HermesVale.lua

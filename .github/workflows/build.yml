@@ -1,0 +1,77 @@
+name: Build & Test
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  linux:
+    name: Linux (x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libsdl2-dev libcurl4-openssl-dev libgl1-mesa-dev
+
+      - name: Configure (Release)
+        run: cmake -S overlay -B build -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: cmake --build build -j"$(nproc)"
+
+      - name: Verify --version and --self-test
+        run: |
+          ./build/hermesvale --version
+          ./build/hermesvale --self-test --config config.example.ini
+
+      - name: Stage Linux artifact
+        run: |
+          mkdir -p dist/hermesvale-linux-x86_64/addon
+          cp build/hermesvale dist/hermesvale-linux-x86_64/
+          cp config.example.ini dist/hermesvale-linux-x86_64/
+          cp -r addon/HermesVale dist/hermesvale-linux-x86_64/addon/
+
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: hermesvale-linux-x86_64
+          path: dist/hermesvale-linux-x86_64
+
+  windows:
+    name: Windows (x64 MSVC)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure (Release, static SDL2 + WinHTTP)
+        run: cmake -S overlay -B build -DHV_FETCH_SDL2=ON
+
+      - name: Build
+        run: cmake --build build --config Release --parallel
+
+      - name: Verify --version and --self-test
+        shell: pwsh
+        run: |
+          .\build\Release\hermesvale.exe --version
+          .\build\Release\hermesvale.exe --self-test --config config.example.ini
+
+      - name: Stage Windows artifact
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/hermesvale-windows-x64/addon | Out-Null
+          Copy-Item build/Release/hermesvale.exe dist/hermesvale-windows-x64/
+          Copy-Item config.example.ini dist/hermesvale-windows-x64/
+          Copy-Item -Recurse addon/HermesVale dist/hermesvale-windows-x64/addon/
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: hermesvale-windows-x64
+          path: dist/hermesvale-windows-x64

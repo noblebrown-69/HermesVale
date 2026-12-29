@@ -1,0 +1,24 @@
+# systemd user service: start the HermesVale watcher at login.
+# The watcher stays hidden and waits for WoW (Wow.exe, also under Proton/Wine).
+# Press Ctrl+Shift+H to show or hide the HUD.
+#
+# Install:
+#   mkdir -p ~/.config/systemd/user
+#   cp scripts/autostart/hermesvale-watch.service ~/.config/systemd/user/
+#   # edit ExecStart if the binary is not in ~/.local/bin
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now hermesvale-watch.service
+
+[Unit]
+Description=HermesVale HUD watcher (waits for WoW)
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/hermesvale --watch-wow
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target

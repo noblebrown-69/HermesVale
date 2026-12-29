@@ -1,0 +1,49 @@
+# Build output
+build/
+build-*/
+out/
+cmake-build-*/
+CMakeCache.txt
+CMakeFiles/
+CMakeUserPresets.json
+compile_commands.json
+install_manifest.txt
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.dll
+*.dylib
+*.exe
+*.pdb
+*.AppImage
+dist/
+
+# Local configuration and environment
+.env
+.env.*
+*.local
+*.local.*
+config.local/
+bgm.conf
+
+# Editors and IDEs
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+*.user
+*.suo
+.cache/
+.clangd/
+
+# OS junk
+.DS_Store
+._*
+Thumbs.db
+desktop.ini
+
+# Local bot configuration (copy from config.example.ini)
+config.ini

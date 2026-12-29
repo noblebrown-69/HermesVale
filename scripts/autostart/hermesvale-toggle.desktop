@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=HermesVale: show/hide HUD
+Comment=Toggles the HermesVale HUD. Useful on Wayland, where global hotkeys are limited.
+Exec=hermesvale --toggle
+Terminal=false
+NoDisplay=true

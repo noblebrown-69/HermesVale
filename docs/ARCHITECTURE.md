@@ -1,0 +1,122 @@
+# HermesVale: v1 Architecture
+
+Target game: **World of Warcraft: Forever 1.60.1** (addon `## Interface: 16001`).
+Target platforms: Linux (single AppImage) and Windows (single portable `.exe`).
+
+## 1. Portable C++20 overlay
+
+One codebase, one binary per platform.
+
+- **UI toolkit:** SDL3 for the window, events, and rendering; Dear ImGui for the
+  HUD. Both are vendored or fetched at configure time so the result stays a
+  single self-contained executable.
+- **Window:** borderless, always-on-top, semi-transparent, draggable by its
+  title strip. Position, size, and opacity persist in a local config file.
+- **Interaction:** a global hotkey opens the question box; optional
+  push-to-talk later. A bot picker sits at the top of the window.
+- **Shared core** (no OS calls): HUD layout, combat-log tailer,
+  `SavedVariables` reader, config, bot router, lookup clients.
+
+### Minimal OS shims
+
+Everything platform-specific lives behind a small interface
+(`platform.hpp`: window hints, global hotkey, window capture, WoW folder
+discovery):
+
+| Concern | `platform_linux` | `platform_win32` |
+| --- | --- | --- |
+| Transparent always-on-top window | X11 (`_NET_WM_STATE_ABOVE`, ARGB visual); Wayland via SDL3's Wayland backend | Win32 layered window (`WS_EX_LAYERED`, `WS_EX_TOPMOST`) |
+| Global hotkey | X11 `XGrabKey`; Wayland via the desktop portal GlobalShortcuts | `RegisterHotKey` |
+| Window capture | PipeWire + xdg-desktop-portal on Wayland; X11 `XGetImage`/XComposite on X11 | DXGI Desktop Duplication |
+| WoW folder | Wine prefix / Proton compatdata `_forever_` folder, or `HV_WOW_ROOT` | `<WoW>\_forever_`, or `HV_WOW_ROOT` |
+
+The starter in `overlay/src/main.cpp` already implements WoW folder and
+combat-log discovery with no external dependencies, so it builds today on both
+platforms.
+
+## 2. Read-only live context pipeline
+
+Three read-only sources, merged into one context snapshot for the bot:
+
+1. **Combat log tail.** When combat logging is on, the game appends to
+   `Logs/WoWCombatLog-*.txt` (or `WoWCombatLog.txt`) continuously. The overlay
+   watches the newest file and tails new lines, keeping a short rolling window
+   of recent events (kills, deaths, damage taken, zone-relevant encounters).
+2. **Addon snapshot.** `WTF/Account/<account>/SavedVariables/HermesVale.lua`
+   holds character, zone, quests, bags, and gear. The game writes it on
+   `/reload` and logout, so the overlay treats it as the latest known state and
+   re-reads it when the file changes.
+3. **On-demand window capture.** A single frame of the game window, taken when
+   the user asks a question (or at a low cadence if enabled), lets the bot read
+   what is on screen: quest text, tooltips, the map.
+
+No source reads game memory, injects code, or sends input.
+
+## 3. Companion Lua addon
+
+`addon/HermesVale/`, `## Interface: 16001`.
+
+- Snapshots character (name, realm, class, level, faction), zone (name,
+  subzone, map), quest log, bag summary, and equipped gear into
+  `HermesValeDB`.
+- Triggers: login, entering the world, zone change, quest log updates, and
+  logout. Debounced so frequent events do not churn.
+- Slash commands: `/hv` (status), `/hv snapshot` (force a snapshot),
+  `/hv help`.
+- Uses modern namespaced APIs (`C_Map`, `C_QuestLog`, `C_Container`) with
+  nil-safe guards and falls back to legacy globals where needed.
+- **Zero protected calls.** No targeting, no casting, no secure frame changes,
+  no network, no file I/O beyond its own `SavedVariables`.
+
+## 4. Bot router
+
+- **Session bot picker.** The user chooses which bot handles the session.
+  - Grok Bot assistants, reached over Discord or through a webhook routine.
+  - Optional direct xAI API personas.
+- **Request shape.** Each question carries the user's text plus the current
+  context snapshot (character, zone, quests, recent combat events, optional
+  screenshot).
+- **External lookups** the bot side may use:
+  - Wowhead guides and quest/NPC pages.
+  - Warcraft Logs and Armory character data.
+  - WoW Forever shared-market Auction House data from player-scanned trackers,
+    plus the user's own Auctionator/AHDB scans.
+- **Endpoint keys.** Any keys live only in the user's local config or
+  environment, never in the repository.
+
+## 5. v1 milestones
+
+| # | Milestone | Owner suggestion | Done when |
+| --- | --- | --- | --- |
+| M0 | Starter scaffold: build, `--version`, `--self-test`, addon skeleton | either | Builds and runs on Linux and Windows |
+| M1 | Transparent, draggable, always-on-top window with SDL3 + ImGui | shared | Window shows on both platforms, opacity adjustable |
+| M2a | Linux shim: X11/Wayland window, hotkey, PipeWire/X11 capture | Linux collaborator | Hotkey opens the question box; capture returns a frame |
+| M2b | Windows shim: layered window, `RegisterHotKey`, DXGI capture | Windows collaborator | Same checks on Windows |
+| M3 | Combat-log tailer and `SavedVariables` reader | shared | Context snapshot updates live while playing |
+| M4 | Addon: bags, gear, talents; `/hv log` to toggle combat logging | either | Snapshot contains bags and gear after `/reload` |
+| M5 | Bot router: local OpenAI-compatible endpoint first, then Grok Bot webhook | shared | A typed question returns an answer in the HUD |
+| M6 | Lookups: Wowhead, Armory/Warcraft Logs, Auction House data | shared | Answers cite looked-up data |
+| M7 | Packaging: Linux AppImage, portable Windows `.exe` | split by platform | Single file runs on a clean machine of each OS |
+
+## Safety boundary (applies to every milestone)
+
+A read-only overlay, designed to stay within the rules. Anti-cheat cleanliness
+and Blizzard policy approval are separate claims:
+
+1. **Lua companion addon.** Uses only Blizzard's sanctioned UI API: zero
+   protected calls, no networking, no targeting, and no file I/O beyond its own
+   `SavedVariables`.
+2. **Overlay window and file readers (anti-cheat clean).** A standard borderless
+   always-on-top desktop window, the same class as Discord or OBS, reading only
+   files WoW itself writes (`Logs/WoWCombatLog-*.txt` and `SavedVariables`).
+   Zero memory reading, zero DLL or process injection, zero input synthesis,
+   zero automated targeting.
+3. **AI advisor and Blizzard policy.** Anti-cheat cleanliness is not Blizzard
+   policy approval. Blizzard does not pre-approve third-party tools,
+   enforcement is opaque, and use is at the player's own risk. Proactive Watch
+   is opt-in and off by default, so the default experience is purely
+   user-initiated Q&A.
+
+The overlay may suggest; the player acts. The game must run in Windowed
+(Fullscreen) / borderless fullscreen, not exclusive fullscreen, or the OS keeps
+the overlay behind the game window.

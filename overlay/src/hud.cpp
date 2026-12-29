@@ -1,0 +1,1327 @@
+#include "hud.hpp"
+
+#include <SDL.h>
+#include <SDL_opengl.h>
+
+#include <algorithm>
+#include <cctype>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <ctime>
+#include <deque>
+#include <fstream>
+#include <map>
+#include <memory>
+#include <sstream>
+
+#include "imgui.h"
+#include "backends/imgui_impl_opengl3.h"
+#include "backends/imgui_impl_sdl2.h"
+
+#include "bot_router.hpp"
+#include "setup_prompts.hpp"
+#include "combat_log.hpp"
+#include "chat_bridge.hpp"
+#include "saved_vars.hpp"
+#include "watcher.hpp"
+#include "wow_lookup.hpp"
+#include "wow_paths.hpp"
+#include "hotkey.hpp"
+#include "wow_process.hpp"
+#include <atomic>
+#include <iostream>
+
+namespace fs = std::filesystem;
+
+namespace hv {
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+// ---- Palette: obsidian, ember, gold ------------------------------------------
+constexpr ImVec4 rgb(int r, int g, int b, float a = 1.0f) {
+    return ImVec4(r / 255.0f, g / 255.0f, b / 255.0f, a);
+}
+const ImVec4 kObsidian = rgb(0x0d, 0x13, 0x13);
+const ImVec4 kPanel = rgb(0x14, 0x1c, 0x1c);
+const ImVec4 kPanelHi = rgb(0x1c, 0x28, 0x27);
+const ImVec4 kLine = rgb(0x28, 0x3e, 0x3b);
+const ImVec4 kGold = rgb(0x57, 0xc7, 0xa6);
+const ImVec4 kEmber = rgb(0x4a, 0xa8, 0xd8);
+const ImVec4 kText = rgb(0xed, 0xe3, 0xd3);
+const ImVec4 kMuted = rgb(0x9c, 0x8d, 0x7a);
+const ImVec4 kGreen = rgb(0x8f, 0xbf, 0x6a);
+
+ImU32 col(const ImVec4& c, float alphaMul = 1.0f) {
+    return ImGui::ColorConvertFloat4ToU32(ImVec4(c.x, c.y, c.z, c.w * alphaMul));
+}
+
+void applyTheme(float surfaceAlpha) {
+    ImGuiStyle& s = ImGui::GetStyle();
+    s.WindowRounding = 10.0f;
+    s.ChildRounding = 8.0f;
+    s.FrameRounding = 6.0f;
+    s.PopupRounding = 8.0f;
+    s.GrabRounding = 6.0f;
+    s.ScrollbarRounding = 6.0f;
+    s.WindowBorderSize = 0.0f;
+    s.ChildBorderSize = 1.0f;
+    s.FrameBorderSize = 0.0f;
+    s.PopupBorderSize = 1.0f;
+    s.WindowPadding = ImVec2(0, 0);
+    s.FramePadding = ImVec2(9, 6);
+    s.ItemSpacing = ImVec2(8, 7);
+    s.ScrollbarSize = 8.0f;
+
+    ImVec4* c = s.Colors;
+    c[ImGuiCol_Text] = kText;
+    c[ImGuiCol_TextDisabled] = kMuted;
+    c[ImGuiCol_WindowBg] = ImVec4(kObsidian.x, kObsidian.y, kObsidian.z, surfaceAlpha);
+    c[ImGuiCol_ChildBg] = ImVec4(0, 0, 0, 0);
+    c[ImGuiCol_PopupBg] = rgb(0x12, 0x1a, 0x1a, 0.98f);
+    c[ImGuiCol_Border] = ImVec4(kLine.x, kLine.y, kLine.z, 0.9f);
+    c[ImGuiCol_FrameBg] = kPanel;
+    c[ImGuiCol_FrameBgHovered] = kPanelHi;
+    c[ImGuiCol_FrameBgActive] = kPanelHi;
+    c[ImGuiCol_Button] = kPanelHi;
+    c[ImGuiCol_ButtonHovered] = rgb(0x24, 0x38, 0x36);
+    c[ImGuiCol_ButtonActive] = rgb(0x4a, 0x36, 0x24);
+    c[ImGuiCol_Header] = rgb(0x3a, 0x2c, 0x1e);
+    c[ImGuiCol_HeaderHovered] = rgb(0x4a, 0x36, 0x24);
+    c[ImGuiCol_HeaderActive] = rgb(0x55, 0x3e, 0x28);
+    c[ImGuiCol_SliderGrab] = kGold;
+    c[ImGuiCol_SliderGrabActive] = kEmber;
+    c[ImGuiCol_CheckMark] = kGold;
+    c[ImGuiCol_ScrollbarBg] = ImVec4(0, 0, 0, 0);
+    c[ImGuiCol_ScrollbarGrab] = kLine;
+    c[ImGuiCol_ScrollbarGrabHovered] = kMuted;
+    c[ImGuiCol_Separator] = kLine;
+    c[ImGuiCol_TextSelectedBg] = ImVec4(kGold.x, kGold.y, kGold.z, 0.35f);
+}
+
+// ---- Fonts ---------------------------------------------------------------------
+std::string findFont(bool bold) {
+    std::vector<fs::path> candidates;
+#ifdef _WIN32
+    const fs::path fonts = fs::path(envOrEmpty("WINDIR").empty() ? "C:\\Windows" : envOrEmpty("WINDIR")) / "Fonts";
+    if (bold) candidates = {fonts / "seguisb.ttf", fonts / "segoeuib.ttf", fonts / "arialbd.ttf"};
+    else candidates = {fonts / "segoeui.ttf", fonts / "arial.ttf"};
+#else
+    if (bold) candidates = {"/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+                            "/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf",
+                            "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+                            "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf"};
+    else candidates = {"/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                       "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf",
+                       "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+                       "/usr/share/fonts/TTF/DejaVuSans.ttf"};
+#endif
+    std::error_code ec;
+    for (const auto& p : candidates)
+        if (fs::is_regular_file(p, ec)) return p.string();
+    return {};
+}
+
+// ---- Demo fixtures -------------------------------------------------------------
+const char* kDemoSavedVars = R"LUA(
+HermesValeDB = {
+	["version"] = "0.1.0",
+	["reason"] = "ZONE_CHANGED_NEW_AREA",
+	["updated"] = 1798480200,
+	["character"] = {
+		["name"] = "Tharok",
+		["realm"] = "Blackrock",
+		["class"] = "Warrior",
+		["classFile"] = "WARRIOR",
+		["level"] = 24,
+		["faction"] = "Horde",
+	},
+	["zone"] = {
+		["name"] = "The Barrens",
+		["subzone"] = "The Crossroads",
+		["mapID"] = 1413,
+		["mapName"] = "The Barrens",
+		["x"] = 51.5,
+		["y"] = 30.9,
+	},
+	["quests"] = {
+		{
+			["title"] = "Lost in Battle",
+			["questID"] = 4921,
+			["level"] = 25,
+			["complete"] = false,
+		}, -- [1]
+		{
+			["title"] = "Disrupt the Attacks",
+			["questID"] = 871,
+			["level"] = 25,
+			["complete"] = false,
+		}, -- [2]
+		{
+			["title"] = "Raptor Thieves",
+			["questID"] = 869,
+			["level"] = 16,
+			["complete"] = true,
+		}, -- [3]
+		{
+			["title"] = "Harpy Raiders",
+			["questID"] = 867,
+			["level"] = 18,
+			["complete"] = false,
+		}, -- [4]
+	},
+	["bags"] = {
+		["slots"] = 52,
+		["used"] = 37,
+		["free"] = 15,
+		["money"] = 128436,
+	},
+}
+)LUA";
+
+const char* kDemoCombatLog =
+    "12/28 19:41:02.114  ZONE_CHANGE,1413,\"The Barrens\",0\n"
+    "12/28 19:42:10.502  SPELL_CAST_SUCCESS,Player-1-0001,\"Tharok\",0x511,0x0,Creature-0-1,\"Razormane Scout\",0xa48,0x0,78,\"Heroic Strike\",0x1\n"
+    "12/28 19:42:10.910  SWING_DAMAGE,Player-1-0001,\"Tharok\",0x511,0x0,Creature-0-1,\"Razormane Scout\",0xa48,0x0,142,0,1,0,0,0,nil,nil,nil\n"
+    "12/28 19:42:12.377  SWING_DAMAGE,Creature-0-1,\"Razormane Scout\",0xa48,0x0,Player-1-0001,\"Tharok\",0x511,0x0,38,0,1,0,0,0,nil,nil,nil\n"
+    "12/28 19:42:14.020  SPELL_CAST_SUCCESS,Player-1-0001,\"Tharok\",0x511,0x0,Creature-0-1,\"Razormane Scout\",0xa48,0x0,772,\"Rend\",0x1\n"
+    "12/28 19:42:17.645  PARTY_KILL,Player-1-0001,\"Tharok\",0x511,0x0,Creature-0-1,\"Razormane Scout\",0xa48,0x0\n"
+    "12/28 19:42:17.646  UNIT_DIED,0000000000000000,nil,0x80000000,0x80000000,Creature-0-1,\"Razormane Scout\",0xa48,0x0\n"
+    "12/28 19:43:40.118  SWING_DAMAGE,Creature-0-2,\"Razormane Water Seeker\",0xa48,0x0,Player-1-0001,\"Tharok\",0x511,0x0,45,0,1,0,0,0,nil,nil,nil\n"
+    "12/28 19:43:44.731  PARTY_KILL,Player-1-0001,\"Tharok\",0x511,0x0,Creature-0-2,\"Razormane Water Seeker\",0xa48,0x0\n";
+
+// Writes the demo fixtures under a fresh temp folder shaped like _forever_.
+fs::path writeDemoRoot() {
+    std::error_code ec;
+    const fs::path root = fs::temp_directory_path(ec) /
+                          ("bgm-demo-" + std::to_string(static_cast<long long>(std::time(nullptr))));
+    const fs::path sv = root / "WTF" / "Account" / "DEMO" / "SavedVariables";
+    fs::create_directories(sv, ec);
+    fs::create_directories(root / "Logs", ec);
+    fs::create_directories(root / "Interface", ec);
+    std::ofstream(sv / "HermesVale.lua") << kDemoSavedVars;
+    std::ofstream(root / "Logs" / "WoWCombatLog-demo.txt") << kDemoCombatLog;
+    return root;
+}
+
+std::string ageString(fs::file_time_type t) {
+    const auto sys = std::chrono::time_point_cast<std::chrono::system_clock::duration>(
+        t - fs::file_time_type::clock::now() + std::chrono::system_clock::now());
+    const auto secs = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now() - sys).count();
+    if (secs < 0) return "just now";
+    if (secs < 60) return std::to_string(secs) + "s ago";
+    if (secs < 3600) return std::to_string(secs / 60) + " min ago";
+    if (secs < 86400) return std::to_string(secs / 3600) + " h ago";
+    return std::to_string(secs / 86400) + " d ago";
+}
+
+// ---- Chat ----------------------------------------------------------------------
+struct ChatEntry {
+    enum class Who { User, Bot, Note, Alert } who;
+    std::string speaker;
+    std::string text;
+    bool pending = false;
+    std::uint64_t requestId = 0;
+    std::string badge;
+    std::string askPrompt;
+    double pendingSince = 0.0;
+};
+
+// ---- App state -------------------------------------------------------------------
+struct App {
+    HudOptions opts;
+    SDL_Window* window = nullptr;
+
+    AppConfig config;
+    std::string configSource;
+    int activeBot = 0;
+
+    fs::path foreverDir;
+    fs::path snapshotPath;
+    fs::file_time_type snapshotTime{};
+    Snapshot snapshot;
+    bool hasSnapshot = false;
+    std::string snapshotAge;
+
+    std::unique_ptr<CombatLogTail> tail;
+    std::unique_ptr<ChatLogTail> chatLog;
+    bool gameQuestionSeen = false;
+    bool showForGameQuestion = false;
+
+    std::unique_ptr<BotWorker> worker;
+    std::vector<ChatEntry> chat;
+    char input[1024] = "";
+    bool focusInput = true;
+    bool scrollToBottom = true;
+
+    bool watchMode = false;
+    GameWatcher watcher;
+    double copiedUntil = 0.0;
+
+    float opacity = 0.90f;
+    bool collapsed = false;
+    bool contextOpen = false;
+    bool showOpacity = false;
+    bool showPrompts = false;
+    int copiedPromptIdx = -1;
+    double promptCopiedUntil = 0.0;
+    int expandedW = 560, expandedH = 660;
+    bool running = true;
+    bool watchWow = false;     // --watch-wow session
+    bool visible = true;
+    bool wowRunning = false;
+    bool hideRequested = false;
+
+    double lastPoll = -10.0;
+    bool dragging = false;
+    int dragDX = 0, dragDY = 0;
+
+    const BotProfile& bot() const { return config.bots[static_cast<std::size_t>(activeBot)]; }
+    LookupConfig lookupConfig() const {
+        return LookupConfig{config.autoWowhead, config.ahApiUrl, config.armoryUrl,
+                            config.warcraftlogsUrl, foreverDir, opts.exeDir};
+    }
+};
+
+GameContext currentContext(const App& app);
+
+void refreshSources(App& app, bool force, double nowSeconds) {
+    std::string root = app.opts.wowRoot.empty() ? app.config.wowRoot : app.opts.wowRoot;
+    const Discovery d = discover(root);
+    std::error_code ec;
+    if (d.foreverDir != app.foreverDir || force) {
+        app.foreverDir = d.foreverDir;
+        app.tail = d.foreverDir.empty() ? nullptr
+                                        : std::make_unique<CombatLogTail>(d.foreverDir / "Logs");
+        app.chatLog = d.foreverDir.empty() ? nullptr
+                                           : std::make_unique<ChatLogTail>(d.foreverDir / "Logs" / "WoWChatLog.txt");
+        app.snapshotPath.clear();
+    }
+    const fs::path newest = d.snapshots.empty() ? fs::path() : d.snapshots.front();
+    if (newest != app.snapshotPath) {
+        app.snapshotPath = newest;
+        app.snapshotTime = {};
+    }
+    if (!app.snapshotPath.empty()) {
+        const auto t = fs::last_write_time(app.snapshotPath, ec);
+        if (!ec && (t != app.snapshotTime || force)) {
+            app.snapshotTime = t;
+            const SnapshotResult r = loadSavedVariables(app.snapshotPath);
+            app.hasSnapshot = r.ok;
+            if (r.ok) app.snapshot = r.snapshot;
+        }
+        app.snapshotAge = ageString(app.snapshotTime);
+    } else {
+        app.hasSnapshot = false;
+    }
+    if (app.tail) app.tail->poll();
+
+    if (app.watchMode) {
+        const std::uint64_t totalLines = app.tail ? app.tail->totalLines() : 0;
+        const auto alerts = app.watcher.update(currentContext(app), totalLines, nowSeconds);
+        for (const auto& a : alerts) {
+            ChatEntry ce;
+            ce.who = ChatEntry::Who::Alert;
+            ce.speaker = a.title;
+            ce.text = a.detail;
+            ce.badge = watchKindLabel(a.kind);
+            ce.askPrompt = a.askPrompt;
+            app.chat.push_back(std::move(ce));
+            app.scrollToBottom = true;
+        }
+    }
+}
+
+GameContext currentContext(const App& app) {
+    GameContext c;
+    c.hasSnapshot = app.hasSnapshot;
+    c.snapshot = app.snapshot;
+    c.snapshotAge = app.hasSnapshot ? app.snapshotAge : std::string();
+    if (app.tail) {
+        c.logFound = app.tail->hasFile();
+        c.logLive = app.tail->live();
+        c.logZone = app.tail->zone();
+        for (const auto& e : app.tail->recent()) c.recentCombat.push_back(e);
+    }
+    return c;
+}
+
+void submit(App& app, const std::string& text) {
+    std::string q = text;
+    while (!q.empty() && std::isspace(static_cast<unsigned char>(q.back()))) q.pop_back();
+    std::size_t first = 0;
+    while (first < q.size() && std::isspace(static_cast<unsigned char>(q[first]))) ++first;
+    q = q.substr(first);
+    if (q.empty()) return;
+    const double nowSec = static_cast<double>(SDL_GetTicks64()) / 1000.0;
+    app.chat.push_back({ChatEntry::Who::User, "You", q, false, 0, {}, {}, 0.0});
+    const std::uint64_t id = app.worker->ask(app.bot(), q, currentContext(app), app.lookupConfig(), app.config.discord);
+    std::string cmd, arg;
+    const std::string speaker = parseSlashCommand(q, cmd, arg)
+                                    ? ((cmd == "wowhead" || cmd == "wh" || cmd == "ah" || cmd == "price")
+                                           ? "Lookup"
+                                           : "Overlay")
+                                    : app.bot().name;
+    app.chat.push_back({ChatEntry::Who::Bot, speaker, "", true, id, {}, {}, nowSec});
+    app.scrollToBottom = true;
+}
+
+const BotProfile& botForGameQuestion(App& app, const std::string& id) {
+    if (!id.empty()) {
+        for (std::size_t i = 0; i < app.config.bots.size(); ++i) {
+            const BotProfile& b = app.config.bots[i];
+            std::string name = b.name;
+            for (char& c : name) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (b.id == id || name == id) return b;
+        }
+    }
+    return app.bot();
+}
+
+// Chat-log bridge: questions typed in the in-game panel arrive as tagged
+// whispers in Logs/WoWChatLog.txt. Route each to the chosen persona.
+void pollGameChat(App& app) {
+    if (!app.chatLog) return;
+    const std::vector<std::string> lines = app.chatLog->poll();
+    const std::string own = app.hasSnapshot ? app.snapshot.name : std::string();
+    for (const auto& line : lines) {
+        GameQuestion q;
+        if (!parseChatLogQuestion(line, own, q)) continue;
+        const BotProfile& bot = botForGameQuestion(app, q.bot);
+        const double nowSec = static_cast<double>(SDL_GetTicks64()) / 1000.0;
+        app.chat.push_back({ChatEntry::Who::User, "You (in game)", q.question, false, 0, {}, {}, 0.0});
+        const std::uint64_t id = app.worker->ask(bot, q.question, currentContext(app), app.lookupConfig(), app.config.discord);
+        app.chat.push_back({ChatEntry::Who::Bot, bot.name, "", true, id, {}, {}, nowSec});
+        app.scrollToBottom = true;
+        app.gameQuestionSeen = true;
+        app.showForGameQuestion = true;
+        std::cout << "chat-bridge: question from game -> " << bot.name << ": " << q.question << std::endl;
+    }
+}
+
+void collectReplies(App& app) {
+    const std::size_t before = app.chat.size();
+    (void)before;
+    std::vector<BotReply> replies;
+    app.worker->collect(replies);
+    for (const auto& r : replies) {
+        for (auto& e : app.chat) {
+            if (e.pending && e.requestId == r.id) {
+                e.pending = false;
+                e.text = r.text;
+                if (!r.ok) e.who = ChatEntry::Who::Note;
+                if (e.speaker != "You")
+                    std::cout << "chat-bridge: reply from " << e.speaker << ": " << r.text << std::endl;
+            }
+        }
+        app.scrollToBottom = true;
+    }
+}
+
+// ---- Drawing helpers -------------------------------------------------------------
+
+// Small vector icons drawn by hand so the UI never depends on glyph coverage.
+enum class Icon { Minus, Close, ChevronDown, ChevronUp, Drop };
+
+void drawIcon(ImDrawList* dl, Icon icon, ImVec2 c, float r, ImU32 color) {
+    const float t = 1.6f;
+    switch (icon) {
+        case Icon::Minus:
+            dl->AddLine(ImVec2(c.x - r, c.y), ImVec2(c.x + r, c.y), color, t);
+            break;
+        case Icon::Close:
+            dl->AddLine(ImVec2(c.x - r, c.y - r), ImVec2(c.x + r, c.y + r), color, t);
+            dl->AddLine(ImVec2(c.x - r, c.y + r), ImVec2(c.x + r, c.y - r), color, t);
+            break;
+        case Icon::ChevronDown:
+            dl->AddLine(ImVec2(c.x - r, c.y - r * 0.5f), ImVec2(c.x, c.y + r * 0.5f), color, t);
+            dl->AddLine(ImVec2(c.x, c.y + r * 0.5f), ImVec2(c.x + r, c.y - r * 0.5f), color, t);
+            break;
+        case Icon::ChevronUp:
+            dl->AddLine(ImVec2(c.x - r, c.y + r * 0.5f), ImVec2(c.x, c.y - r * 0.5f), color, t);
+            dl->AddLine(ImVec2(c.x, c.y - r * 0.5f), ImVec2(c.x + r, c.y + r * 0.5f), color, t);
+            break;
+        case Icon::Drop:  // half-filled circle: opacity
+            dl->AddCircle(c, r, color, 20, t);
+            dl->PathArcTo(c, r - 1.0f, -1.5708f, 1.5708f, 12);
+            dl->PathLineTo(c);
+            dl->PathFillConvex(color);
+            break;
+    }
+}
+
+bool iconButton(const char* id, Icon icon, const char* tooltip, bool active = false) {
+    const float sz = ImGui::GetFrameHeight();
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    const bool pressed = ImGui::InvisibleButton(id, ImVec2(sz, sz));
+    const bool hovered = ImGui::IsItemHovered();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    if (hovered || active)
+        dl->AddRectFilled(p, ImVec2(p.x + sz, p.y + sz), col(hovered ? kPanelHi : kPanel), 6.0f);
+    drawIcon(dl, icon, ImVec2(p.x + sz * 0.5f, p.y + sz * 0.5f), sz * 0.20f,
+             col(hovered || active ? kGold : kMuted));
+    if (hovered && tooltip) ImGui::SetTooltip("%s", tooltip);
+    return pressed;
+}
+
+void drawEmblem(ImDrawList* dl, ImVec2 c, float r) {
+    // A small mountain silhouette with an ember glow: Blackrock Mountain.
+    dl->AddCircleFilled(c, r * 1.15f, col(kEmber, 0.16f), 24);
+    const ImVec2 pts[5] = {ImVec2(c.x - r, c.y + r * 0.7f), ImVec2(c.x - r * 0.35f, c.y - r * 0.35f),
+                           ImVec2(c.x - r * 0.05f, c.y + r * 0.05f), ImVec2(c.x + r * 0.35f, c.y - r * 0.75f),
+                           ImVec2(c.x + r, c.y + r * 0.7f)};
+    dl->AddPolyline(pts, 5, col(kGold), 0, 1.8f);
+    dl->AddLine(ImVec2(c.x - r * 1.05f, c.y + r * 0.72f), ImVec2(c.x + r * 1.05f, c.y + r * 0.72f),
+                col(kEmber), 1.6f);
+}
+
+// ---- Layout ------------------------------------------------------------------------
+
+constexpr float kHeaderH = 46.0f;
+constexpr float kPad = 12.0f;
+
+void drawHeader(App& app, ImFont* bold) {
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const ImVec2 wp = ImGui::GetWindowPos();
+    const float ww = ImGui::GetWindowWidth();
+
+    // Header background and ember underline.
+    dl->AddRectFilled(wp, ImVec2(wp.x + ww, wp.y + kHeaderH), col(rgb(0x19, 0x14, 0x11), 0.55f),
+                      10.0f, ImDrawFlags_RoundCornersTop);
+    dl->AddRectFilledMultiColor(ImVec2(wp.x + 10, wp.y + kHeaderH - 1.5f), ImVec2(wp.x + ww - 10, wp.y + kHeaderH),
+                                col(kEmber, 0.0f), col(kGold, 0.85f), col(kGold, 0.85f), col(kEmber, 0.0f));
+
+    const float frameH = ImGui::GetFrameHeight();
+    ImGui::SetCursorPos(ImVec2(kPad, (kHeaderH - frameH) * 0.5f));
+
+    // Emblem + title.
+    const float titleY = ImGui::GetCursorScreenPos().y;
+    drawEmblem(dl, ImVec2(wp.x + kPad + 10, wp.y + kHeaderH * 0.5f), 9.0f);
+    ImGui::Dummy(ImVec2(24, frameH));
+    ImGui::SameLine(0, 6);
+    ImGui::PushFont(bold);
+    const float titleTextY = (kHeaderH - ImGui::GetTextLineHeight()) * 0.5f;
+    ImGui::SetCursorPosY(titleTextY);
+    ImGui::TextColored(kGold, "Hermes");
+    ImGui::SameLine(0, 0);
+    ImGui::SetCursorPosY(titleTextY);
+    ImGui::TextColored(kText, "Vale");
+    ImGui::PopFont();
+    (void)titleY;
+
+    // Right-aligned controls: [watch] [bot picker] [opacity] [collapse] [close]
+    const float btn = frameH;
+    const float gap = 6.0f;
+    const float watchW = 68.0f;
+    const float pickerW = 130.0f;
+    const float rightW = watchW + pickerW + btn * 4 + gap * 5;
+    ImGui::SameLine();
+    ImGui::SetCursorPos(ImVec2(ww - kPad - rightW, (kHeaderH - frameH) * 0.5f));
+
+    {
+        const ImVec2 wpBtn = ImGui::GetCursorScreenPos();
+        const bool pressed = ImGui::InvisibleButton("##watchToggle", ImVec2(watchW, btn));
+        const bool hov = ImGui::IsItemHovered();
+        if (pressed) {
+            app.watchMode = !app.watchMode;
+            if (app.watchMode) app.watcher.reset();
+        }
+        const ImVec4 bg = app.watchMode ? rgb(0x28, 0x24, 0x1a) : kPanel;
+        dl->AddRectFilled(wpBtn, ImVec2(wpBtn.x + watchW, wpBtn.y + btn),
+                          col(hov ? kPanelHi : bg), 6.0f);
+        dl->AddRect(wpBtn, ImVec2(wpBtn.x + watchW, wpBtn.y + btn),
+                    col(app.watchMode ? kGold : kLine, app.watchMode ? 0.65f : 0.8f), 6.0f);
+        dl->AddCircleFilled(ImVec2(wpBtn.x + 11.0f, wpBtn.y + btn * 0.5f), 3.6f,
+                            col(app.watchMode ? kGreen : kMuted));
+        const float txY = wpBtn.y + (btn - ImGui::GetTextLineHeight()) * 0.5f;
+        dl->AddText(ImVec2(wpBtn.x + 20.0f, txY), col(app.watchMode ? kText : kMuted), "Watch");
+        if (hov) {
+            ImGui::SetTooltip("Opt-in proactive watcher (%s)\nOff by default; read-only, no automated input.\nAlerts on zone, quest, level, death, and damage spikes",
+                              app.watchMode ? "ON" : "OFF");
+        }
+    }
+    ImGui::SameLine(0, gap);
+
+    ImGui::SetNextItemWidth(pickerW);
+    const char* current = app.bot().name.c_str();
+    if (ImGui::BeginCombo("##bot", current, ImGuiComboFlags_HeightLarge)) {
+        for (std::size_t i = 0; i < app.config.bots.size(); ++i) {
+            const bool sel = static_cast<int>(i) == app.activeBot;
+            const BotProfile& b = app.config.bots[i];
+            if (ImGui::Selectable(b.name.c_str(), sel)) app.activeBot = static_cast<int>(i);
+            const char* kind = b.kind == BotKind::Demo ? "offline" : b.kind == BotKind::Discord ? "discord" : b.kind == BotKind::OpenAI ? "openai" : "webhook";
+            ImGui::SameLine();
+            ImGui::TextDisabled("  %s", kind);
+            if (sel) ImGui::SetItemDefaultFocus();
+        }
+        ImGui::EndCombo();
+    }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Session bot");
+
+    ImGui::SameLine(0, gap);
+    {
+        const ImVec2 pBtn = ImGui::GetCursorScreenPos();
+        const bool pressed = ImGui::InvisibleButton("##prompts", ImVec2(btn, btn));
+        const bool hov = ImGui::IsItemHovered();
+        if (hov || app.showPrompts)
+            dl->AddRectFilled(pBtn, ImVec2(pBtn.x + btn, pBtn.y + btn), col(hov ? kPanelHi : kPanel), 6.0f);
+        const ImVec2 qSz = ImGui::CalcTextSize("?");
+        dl->AddText(ImVec2(pBtn.x + (btn - qSz.x) * 0.5f, pBtn.y + (btn - qSz.y) * 0.5f),
+                    col(hov || app.showPrompts ? kGold : kMuted), "?");
+        if (hov) ImGui::SetTooltip("Grok Bot setup prompts (copy-ready)");
+        if (pressed) {
+            app.showPrompts = !app.showPrompts;
+            if (app.showPrompts) ImGui::OpenPopup("##setupPromptsPopup");
+        }
+    }
+    ImGui::SetNextWindowPos(ImVec2(wp.x + std::max(kPad, ww - 400.0f - kPad), wp.y + kHeaderH + 4));
+    ImGui::SetNextWindowSizeConstraints(ImVec2(360.0f, 120.0f), ImVec2(410.0f, 440.0f));
+    if (ImGui::BeginPopup("##setupPromptsPopup")) {
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10, 10));
+        ImGui::TextColored(kGold, "Grok Bot Setup Prompts");
+        ImGui::TextDisabled("Paste into your Grok Bot (see docs/setup-prompts.md)");
+        ImGui::Separator();
+        const double nowSec = static_cast<double>(SDL_GetTicks64()) / 1000.0;
+        int idx = 0;
+        for (const auto& sp : kSetupPrompts) {
+            ImGui::PushID(idx);
+            ImGui::TextColored(kText, "%s", sp.title);
+            ImGui::SameLine();
+            const bool justCopied = (app.copiedPromptIdx == idx && nowSec < app.promptCopiedUntil);
+            if (ImGui::SmallButton(justCopied ? "Copied!" : "Copy")) {
+                ImGui::SetClipboardText(sp.body);
+                app.copiedPromptIdx = idx;
+                app.promptCopiedUntil = nowSec + 2.0;
+            }
+            ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + 360.0f);
+            ImGui::TextDisabled("%s", sp.subtitle);
+            ImGui::PopTextWrapPos();
+            ImGui::Spacing();
+            ImGui::PopID();
+            ++idx;
+        }
+        ImGui::PopStyleVar();
+        if (!app.showPrompts) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    } else {
+        app.showPrompts = false;
+    }
+
+    ImGui::SameLine(0, gap);
+    if (iconButton("##opacity", Icon::Drop, "Opacity", app.showOpacity)) {
+        // Open only on the click itself; reopening every frame would undo
+        // ImGui's close-on-outside-click.
+        app.showOpacity = !app.showOpacity;
+        if (app.showOpacity) ImGui::OpenPopup("##opacityPopup");
+    }
+    ImGui::SetNextWindowPos(ImVec2(wp.x + ww - kPad - 190, wp.y + kHeaderH + 4));
+    if (ImGui::BeginPopup("##opacityPopup")) {
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10, 10));
+        ImGui::TextDisabled("Opacity");
+        ImGui::SetNextItemWidth(160);
+        float pct = app.opacity * 100.0f;
+        if (ImGui::SliderFloat("##op", &pct, 35.0f, 100.0f, "%.0f%%", ImGuiSliderFlags_AlwaysClamp))
+            app.opacity = pct / 100.0f;
+        ImGui::PopStyleVar();
+        if (!app.showOpacity) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    } else {
+        app.showOpacity = false;
+    }
+
+    ImGui::SameLine(0, gap);
+    if (iconButton("##collapse", app.collapsed ? Icon::ChevronDown : Icon::ChevronUp,
+                   app.collapsed ? "Expand" : "Collapse")) {
+        if (!app.collapsed) {
+            SDL_GetWindowSize(app.window, &app.expandedW, &app.expandedH);
+            app.collapsed = true;
+        } else {
+            app.collapsed = false;
+            SDL_SetWindowSize(app.window, app.expandedW, app.expandedH);
+        }
+    }
+    ImGui::SameLine(0, gap);
+    if (iconButton("##close", Icon::Close, app.watchWow ? "Hide (watcher keeps running)" : "Close")) {
+        if (app.watchWow) app.hideRequested = true;
+        else app.running = false;
+    }
+}
+
+void drawContextStrip(App& app) {
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const ImVec2 wp = ImGui::GetWindowPos();
+    const float ww = ImGui::GetWindowWidth();
+    const float frameH = ImGui::GetFrameHeight();
+    const float stripH = frameH + 10.0f;
+    const float top = kHeaderH;
+
+    dl->AddRectFilled(ImVec2(wp.x, wp.y + top), ImVec2(wp.x + ww, wp.y + top + stripH),
+                      col(rgb(0x16, 0x12, 0x10), 0.45f));
+
+    ImGui::SetCursorPos(ImVec2(kPad, top + 5.0f + (frameH - ImGui::GetTextLineHeight()) * 0.5f));
+
+    // Status dot for the combat log.
+    const bool live = app.tail && app.tail->live();
+    const bool haveLog = app.tail && app.tail->hasFile();
+    const ImVec2 dot(ImGui::GetCursorScreenPos().x + 4, ImGui::GetCursorScreenPos().y + ImGui::GetTextLineHeight() * 0.5f);
+    dl->AddCircleFilled(dot, 4.0f, col(live ? kGreen : haveLog ? kGold : kMuted));
+    if (live) dl->AddCircle(dot, 7.0f, col(kGreen, 0.35f), 16, 1.2f);
+    ImGui::Dummy(ImVec2(12, 1));
+    ImGui::SameLine(0, 4);
+
+    // Candidate left texts, most detailed first; the first that fits is drawn.
+    std::vector<std::string> lefts;
+    if (app.hasSnapshot) {
+        const Snapshot& s = app.snapshot;
+        const std::string who = (s.name.empty() ? "?" : s.name) + "  \xC2\xB7  Lv " + std::to_string(s.level) + " " + s.klass;
+        const std::string place = s.subzone.empty() ? s.zone : s.subzone;
+        const std::string quests = std::to_string(s.quests.size()) + (s.quests.size() == 1 ? " quest" : " quests");
+        lefts = {who + "  \xC2\xB7  " + place + "  \xC2\xB7  " + quests, who + "  \xC2\xB7  " + quests, who, s.name};
+    } else if (!app.foreverDir.empty()) {
+        lefts = {"No addon snapshot yet  \xC2\xB7  /reload in game", "No addon snapshot yet"};
+    } else {
+        lefts = {"WoW Forever not found  \xC2\xB7  set HV_WOW_ROOT", "WoW Forever not found"};
+    }
+    // Right-hand combat-log status, long form first.
+    const std::vector<std::string> rights = live ? std::vector<std::string>{"combat log live", "log live"}
+                                           : haveLog ? std::vector<std::string>{"combat log idle", "log idle"}
+                                                     : std::vector<std::string>{"no combat log", "no log"};
+    const float leftX = ImGui::GetCursorScreenPos().x;
+    const float rightLimit = wp.x + ww - kPad - frameH - 4.0f;
+    std::string left = lefts.back();
+    std::string right = rights.back();
+    bool fitted = false;
+    for (const auto& r : rights) {
+        const float edge = rightLimit - ImGui::CalcTextSize(r.c_str()).x - 8.0f;
+        for (const auto& l : lefts) {
+            if (ImGui::CalcTextSize(l.c_str()).x <= edge - leftX) { left = l; right = r; fitted = true; break; }
+        }
+        if (fitted) break;
+    }
+    const float rightW = ImGui::CalcTextSize(right.c_str()).x;
+    const float rightEdge = rightLimit - rightW - 10.0f;
+    const float avail = rightEdge - leftX;
+
+    // Clip the left text if the window is narrow.
+    ImGui::PushClipRect(ImGui::GetCursorScreenPos(),
+                        ImVec2(ImGui::GetCursorScreenPos().x + std::max(20.0f, avail), wp.y + top + stripH), true);
+    ImGui::TextColored(app.hasSnapshot ? kText : kMuted, "%s", left.c_str());
+    ImGui::PopClipRect();
+
+    ImGui::SameLine();
+    ImGui::SetCursorPos(ImVec2(ww - kPad - frameH - 8 - rightW, top + 5.0f + (frameH - ImGui::GetTextLineHeight()) * 0.5f));
+    ImGui::TextColored(live ? kGreen : kMuted, "%s", right.c_str());
+    ImGui::SameLine();
+    ImGui::SetCursorPos(ImVec2(ww - kPad - frameH, top + 5.0f));
+    if (iconButton("##ctx", app.contextOpen ? Icon::ChevronUp : Icon::ChevronDown, "Quest log and recent combat",
+                   app.contextOpen))
+        app.contextOpen = !app.contextOpen;
+
+    ImGui::SetCursorPosY(top + stripH);
+}
+
+void drawContextDetails(App& app) {
+    if (!app.contextOpen || app.collapsed) return;
+    const float ww = ImGui::GetWindowWidth();
+    ImGui::SetCursorPosX(kPad);
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, col(kPanel, 0.55f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10, 8));
+    ImGui::BeginChild("##ctxDetails", ImVec2(ww - kPad * 2, 150), ImGuiChildFlags_Borders,
+                      ImGuiWindowFlags_AlwaysUseWindowPadding);
+
+    ImGui::TextColored(kGold, "Quest log");
+    if (app.hasSnapshot && !app.snapshot.quests.empty()) {
+        for (const auto& q : app.snapshot.quests) {
+            ImGui::Bullet();
+            ImGui::SameLine(0, 4);
+            ImGui::TextColored(q.complete ? kGreen : kText, "%s", q.title.c_str());
+            if (q.level) {
+                ImGui::SameLine(0, 6);
+                ImGui::TextDisabled("L%d", q.level);
+            }
+            if (q.complete) {
+                ImGui::SameLine(0, 6);
+                ImGui::TextColored(kGreen, "complete");
+            }
+        }
+    } else {
+        ImGui::TextDisabled(app.hasSnapshot ? "No active quests." : "No snapshot yet.");
+    }
+    if (app.hasSnapshot) {
+        const Snapshot& s = app.snapshot;
+        std::string meta = "Snapshot " + app.snapshotAge;
+        if (s.hasCoords) {
+            char buf[64];
+            std::snprintf(buf, sizeof buf, "  ·  %.1f, %.1f", s.x, s.y);
+            meta += buf;
+        }
+        if (s.hasBags) meta += "  ·  bags " + std::to_string(s.bagUsed) + "/" + std::to_string(s.bagSlots) +
+                               "  ·  " + formatMoney(s.money);
+        ImGui::TextDisabled("%s", meta.c_str());
+    }
+
+    ImGui::Spacing();
+    ImGui::TextColored(kGold, "Recent combat");
+    if (app.tail && !app.tail->recent().empty()) {
+        const auto& ring = app.tail->recent();
+        const std::size_t n = ring.size();
+        for (std::size_t i = n > 6 ? n - 6 : 0; i < n; ++i) {
+            const auto& e = ring[i];
+            std::string line = e.time + "  " + e.event;
+            if (!e.source.empty()) line += "  " + e.source;
+            if (!e.dest.empty() && e.dest != e.source) line += "  >  " + e.dest;
+            ImGui::TextColored(kMuted, "%s", line.c_str());
+        }
+    } else {
+        ImGui::TextDisabled(app.tail && app.tail->hasFile() ? "No events yet." : "Combat logging is off (/combatlog).");
+    }
+    ImGui::EndChild();
+    ImGui::PopStyleVar();
+    ImGui::PopStyleColor();
+}
+
+std::string firstHttpUrl(const std::string& s) {
+    const auto pos = s.find("https://");
+    if (pos == std::string::npos) return {};
+    std::size_t end = pos;
+    while (end < s.size() && !std::isspace(static_cast<unsigned char>(s[end])) &&
+           s[end] != ')' && s[end] != ']' && s[end] != '"' && s[end] != '<') {
+        ++end;
+    }
+    return s.substr(pos, end - pos);
+}
+
+void drawAlertCard(const ChatEntry& e, int idx, float rowW, std::string& pendingAsk) {
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    const float askW = 68.0f;
+    const float textW = std::max(80.0f, rowW - askW - 32.0f);
+
+    const std::string headline = (e.badge.empty() ? std::string() : ("[" + e.badge + "] ")) + e.speaker;
+    const ImVec2 hSz = ImGui::CalcTextSize(headline.c_str(), nullptr, false, textW);
+    const ImVec2 dSz = e.text.empty() ? ImVec2(0, 0)
+                                      : ImGui::CalcTextSize(e.text.c_str(), nullptr, false, textW);
+    const float cardH = std::max(44.0f, hSz.y + (e.text.empty() ? 0.0f : dSz.y + 3.0f) + 16.0f);
+
+    dl->AddRectFilled(p, ImVec2(p.x + rowW, p.y + cardH), col(rgb(0x22, 0x1b, 0x15), 0.92f), 8.0f);
+    dl->AddRect(p, ImVec2(p.x + rowW, p.y + cardH), col(kGold, 0.45f), 8.0f);
+    dl->AddRectFilled(ImVec2(p.x, p.y + 4.0f), ImVec2(p.x + 3.5f, p.y + cardH - 4.0f), col(kEmber, 0.95f), 2.0f);
+
+    ImGui::SetCursorScreenPos(ImVec2(p.x + 12.0f, p.y + 8.0f));
+    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + textW);
+    ImGui::TextColored(kGold, "%s", headline.c_str());
+    if (!e.text.empty()) {
+        ImGui::SetCursorScreenPos(ImVec2(p.x + 12.0f, p.y + 8.0f + hSz.y + 3.0f));
+        ImGui::TextColored(kMuted, "%s", e.text.c_str());
+    }
+    ImGui::PopTextWrapPos();
+
+    if (!e.askPrompt.empty()) {
+        const float btnH = ImGui::GetFrameHeight();
+        ImGui::SetCursorScreenPos(ImVec2(p.x + rowW - askW - 8.0f, p.y + (cardH - btnH) * 0.5f));
+        ImGui::PushID(idx);
+        ImGui::PushStyleColor(ImGuiCol_Button, rgb(0x4b, 0x32, 0x19));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, rgb(0x64, 0x42, 0x20));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, rgb(0x7c, 0x50, 0x24));
+        ImGui::PushStyleColor(ImGuiCol_Text, kGold);
+        if (ImGui::Button("Ask Bot", ImVec2(askW, 0))) pendingAsk = e.askPrompt;
+        ImGui::PopStyleColor(4);
+        ImGui::PopID();
+    }
+
+    ImGui::SetCursorScreenPos(ImVec2(p.x, p.y + cardH));
+    ImGui::Dummy(ImVec2(rowW, 0));
+}
+
+void drawBubble(const ChatEntry& e, int idx, float maxWidth, double nowSeconds, double& copiedUntil) {
+    const bool user = e.who == ChatEntry::Who::User;
+    const float wrap = maxWidth - 24.0f;
+    std::string pendingText;
+    if (e.pending) {
+        const int elapsed = e.pendingSince > 0.0 ? std::max(0, static_cast<int>(nowSeconds - e.pendingSince)) : 0;
+        const int dots = (static_cast<int>(nowSeconds * 2.0) % 3) + 1;
+        pendingText = "Waiting for " + (e.speaker.empty() ? std::string("bot") : e.speaker) +
+                      std::string(static_cast<std::size_t>(dots), '.');
+        if (elapsed > 0) pendingText += " (" + std::to_string(elapsed) + "s)";
+    }
+    const char* text = e.pending ? pendingText.c_str() : e.text.c_str();
+
+    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + wrap);
+    const ImVec2 textSize = ImGui::CalcTextSize(text, nullptr, false, wrap);
+    ImGui::PopTextWrapPos();
+    const float bubbleW = std::min(maxWidth, textSize.x + 24.0f);
+    const float lineH = ImGui::GetTextLineHeight();
+    const std::string url = (!user && !e.pending) ? firstHttpUrl(e.text) : std::string();
+    const float extraH = url.empty() ? 0.0f : (ImGui::GetFrameHeight() + 4.0f);
+    const float bubbleH = textSize.y + 16.0f + extraH;
+
+    const float startX = ImGui::GetCursorPosX();
+    const float rowW = ImGui::GetContentRegionAvail().x;
+    if (user) ImGui::SetCursorPosX(startX + rowW - bubbleW - 4.0f);
+
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const ImVec4 fill = user ? rgb(0x3b, 0x2a, 0x1a) : e.who == ChatEntry::Who::Note ? rgb(0x2a, 0x1c, 0x18) : kPanel;
+    dl->AddRectFilled(p, ImVec2(p.x + bubbleW, p.y + bubbleH), col(fill, user ? 0.95f : 0.85f), 9.0f);
+    dl->AddRect(p, ImVec2(p.x + bubbleW, p.y + bubbleH),
+                col(user ? kEmber : kLine, user ? 0.55f : 0.9f), 9.0f);
+
+    ImGui::SetCursorScreenPos(ImVec2(p.x + 12.0f, p.y + 8.0f));
+    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + wrap);
+    ImGui::TextColored(e.pending ? kMuted : kText, "%s", text);
+    ImGui::PopTextWrapPos();
+
+    if (!url.empty()) {
+        ImGui::SetCursorScreenPos(ImVec2(p.x + 12.0f, p.y + 10.0f + textSize.y));
+        ImGui::PushID(idx);
+        ImGui::PushStyleColor(ImGuiCol_Button, rgb(0x2c, 0x23, 0x1b));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, rgb(0x41, 0x31, 0x22));
+        ImGui::PushStyleColor(ImGuiCol_Text, kGold);
+        if (ImGui::SmallButton("Copy URL")) {
+            SDL_SetClipboardText(url.c_str());
+            copiedUntil = nowSeconds + 2.0;
+        }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", url.c_str());
+        ImGui::PopStyleColor(3);
+        ImGui::PopID();
+    }
+
+    ImGui::SetCursorScreenPos(ImVec2(startX, p.y + bubbleH));
+    ImGui::Dummy(ImVec2(rowW, 0));
+    (void)lineH;
+}
+
+void drawChat(App& app, float bottomReserve, double nowSeconds) {
+    const float ww = ImGui::GetWindowWidth();
+    const float availH = ImGui::GetWindowHeight() - ImGui::GetCursorPosY() - bottomReserve;
+    ImGui::SetCursorPosX(kPad);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(4, 8));
+    ImGui::BeginChild("##chat", ImVec2(ww - kPad * 2, std::max(40.0f, availH)), ImGuiChildFlags_None,
+                      ImGuiWindowFlags_AlwaysUseWindowPadding);
+
+    const float rowAvail = ImGui::GetContentRegionAvail().x;
+    const float maxWidth = std::min(rowAvail * 0.86f, 520.0f);
+    std::string pendingAsk;
+    for (std::size_t i = 0; i < app.chat.size(); ++i) {
+        const auto& e = app.chat[i];
+        if (e.who == ChatEntry::Who::Alert) {
+            drawAlertCard(e, static_cast<int>(i), rowAvail - 4.0f, pendingAsk);
+            ImGui::Dummy(ImVec2(0, 5));
+            continue;
+        }
+        const bool user = e.who == ChatEntry::Who::User;
+        const float labelW = ImGui::CalcTextSize(e.speaker.c_str()).x;
+        if (user) ImGui::SetCursorPosX(ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - labelW - 6);
+        else ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 6);
+        ImGui::TextColored(user ? kMuted : kGold, "%s", e.speaker.c_str());
+        drawBubble(e, static_cast<int>(i), maxWidth, nowSeconds, app.copiedUntil);
+        ImGui::Dummy(ImVec2(0, 4));
+    }
+    if (nowSeconds < app.copiedUntil) {
+        ImGui::TextColored(kGreen, "  Copied URL to clipboard.");
+    }
+    if (!pendingAsk.empty()) submit(app, pendingAsk);
+    if (app.chat.empty()) {
+        ImGui::Dummy(ImVec2(0, 12));
+        ImGui::TextDisabled("Ask about quests, mobs, or the Auction House.");
+    }
+    if (app.scrollToBottom) {
+        ImGui::SetScrollHereY(1.0f);
+        app.scrollToBottom = false;
+    }
+    ImGui::EndChild();
+    ImGui::PopStyleVar();
+}
+
+void drawInput(App& app) {
+    const float ww = ImGui::GetWindowWidth();
+    const float wh = ImGui::GetWindowHeight();
+    const float frameH = ImGui::GetFrameHeight();
+    const float barH = frameH + 18.0f;
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const ImVec2 wp = ImGui::GetWindowPos();
+    dl->AddLine(ImVec2(wp.x + kPad, wp.y + wh - barH), ImVec2(wp.x + ww - kPad, wp.y + wh - barH), col(kLine, 0.8f));
+
+    const float sendW = 64.0f;
+    ImGui::SetCursorPos(ImVec2(kPad, wh - barH + 9.0f));
+    ImGui::SetNextItemWidth(ww - kPad * 2 - sendW - 8.0f);
+    if (app.focusInput) {
+        ImGui::SetKeyboardFocusHere();
+        app.focusInput = false;
+    }
+    bool send = ImGui::InputTextWithHint("##ask", "Ask a question or /wowhead, /ah, /quest, /help...", app.input, sizeof app.input,
+                                         ImGuiInputTextFlags_EnterReturnsTrue);
+    ImGui::SameLine(0, 8);
+    ImGui::PushStyleColor(ImGuiCol_Button, rgb(0x5a, 0x3a, 0x1c));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, rgb(0x74, 0x49, 0x22));
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive, rgb(0x8a, 0x55, 0x26));
+    ImGui::PushStyleColor(ImGuiCol_Text, kGold);
+    if (ImGui::Button("Send", ImVec2(sendW, 0))) send = true;
+    ImGui::PopStyleColor(4);
+    if (send) {
+        submit(app, app.input);
+        app.input[0] = '\0';
+        app.focusInput = true;
+    }
+}
+
+void drawResizeGrip(App& app) {
+    if (app.collapsed) return;
+    const ImVec2 wp = ImGui::GetWindowPos();
+    const float ww = ImGui::GetWindowWidth();
+    const float wh = ImGui::GetWindowHeight();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const ImU32 c = col(kMuted, 0.7f);
+    for (int i = 0; i < 3; ++i) {
+        const float o = 5.0f + i * 4.0f;
+        dl->AddLine(ImVec2(wp.x + ww - o, wp.y + wh - 4), ImVec2(wp.x + ww - 4, wp.y + wh - o), c, 1.2f);
+    }
+}
+
+void drawFrame(App& app, ImFont* bold, double nowSeconds) {
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(vp->WorkPos);
+    ImGui::SetNextWindowSize(vp->WorkSize);
+    ImGui::Begin("##hud", nullptr,
+                 ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
+                     ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoScrollbar |
+                     ImGuiWindowFlags_NoScrollWithMouse);
+
+    drawHeader(app, bold);
+    drawContextStrip(app);
+    if (!app.collapsed) {
+        ImGui::Dummy(ImVec2(0, 2));
+        drawContextDetails(app);
+        const float frameH = ImGui::GetFrameHeight();
+        drawChat(app, frameH + 18.0f + 4.0f, nowSeconds);
+        drawInput(app);
+        drawResizeGrip(app);
+    }
+
+    // Thin outer border to define the glass edge.
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const ImVec2 wp = ImGui::GetWindowPos();
+    dl->AddRect(wp, ImVec2(wp.x + ImGui::GetWindowWidth() - 1, wp.y + ImGui::GetWindowHeight() - 1),
+                col(kLine, 0.9f), 10.0f, 0, 1.0f);
+
+    // Dragging by the header: start when the header is clicked on empty space.
+    const bool overHeader = ImGui::IsWindowHovered() && ImGui::GetMousePos().y < wp.y + kHeaderH;
+    if (overHeader && ImGui::IsMouseClicked(ImGuiMouseButton_Left) && !ImGui::IsAnyItemHovered() &&
+        !ImGui::IsPopupOpen("##opacityPopup")) {
+        int wx, wy, mx, my;
+        SDL_GetWindowPosition(app.window, &wx, &wy);
+        SDL_GetGlobalMouseState(&mx, &my);
+        app.dragging = true;
+        app.dragDX = mx - wx;
+        app.dragDY = my - wy;
+    }
+    ImGui::End();
+
+    if (app.dragging) {
+        if (!(SDL_GetGlobalMouseState(nullptr, nullptr) & SDL_BUTTON_LMASK)) {
+            app.dragging = false;
+        } else {
+            int mx, my;
+            SDL_GetGlobalMouseState(&mx, &my);
+            SDL_SetWindowPosition(app.window, mx - app.dragDX, my - app.dragDY);
+        }
+    }
+}
+
+SDL_HitTestResult SDLCALL hitTest(SDL_Window* win, const SDL_Point* p, void*) {
+    int w, h;
+    SDL_GetWindowSize(win, &w, &h);
+    const int b = 6;
+    const bool l = p->x < b, r = p->x >= w - b, t = p->y < b, bt = p->y >= h - b;
+    if (t && l) return SDL_HITTEST_RESIZE_TOPLEFT;
+    if (t && r) return SDL_HITTEST_RESIZE_TOPRIGHT;
+    if (bt && l) return SDL_HITTEST_RESIZE_BOTTOMLEFT;
+    if (bt && r) return SDL_HITTEST_RESIZE_BOTTOMRIGHT;
+    if (t) return SDL_HITTEST_RESIZE_TOP;
+    if (bt) return SDL_HITTEST_RESIZE_BOTTOM;
+    if (l) return SDL_HITTEST_RESIZE_LEFT;
+    if (r) return SDL_HITTEST_RESIZE_RIGHT;
+    return SDL_HITTEST_NORMAL;
+}
+
+}  // namespace
+
+int runHud(const HudOptions& opts) {
+    App app;
+    app.opts = opts;
+
+    // Config.
+    {
+        const fs::path cfgPath = findConfigFile(opts.configPath, opts.exeDir);
+        if (!cfgPath.empty()) {
+            std::string err;
+            if (!loadAppConfig(cfgPath, app.config, err))
+                std::fprintf(stderr, "config: %s\n", err.c_str());
+            app.configSource = cfgPath.string();
+        }
+        finalizeConfig(app.config);
+        app.opacity = std::clamp(app.config.opacity, 0.35f, 1.0f);
+        app.watchMode = app.config.watchMode;
+        for (std::size_t i = 0; i < app.config.bots.size(); ++i)
+            if (app.config.bots[i].id == app.config.activeBot) app.activeBot = static_cast<int>(i);
+    }
+
+    fs::path demoRoot;
+    if (opts.demoState) {
+        demoRoot = writeDemoRoot();
+        app.opts.wowRoot = demoRoot.string();
+        // The demo showcases the opt-in Watch alert card, so turn Watch on for
+        // this session only. Normal launches keep Watch off unless enabled.
+        app.watchMode = true;
+    }
+
+    if (SDL_Init(SDL_INIT_VIDEO) != 0) {
+        std::fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
+        return 1;
+    }
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_FLAGS, 0);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
+    SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
+    SDL_GL_SetAttribute(SDL_GL_ALPHA_SIZE, 8);
+
+    const int winW = 560, winH = 660;
+    Uint32 flags = SDL_WINDOW_OPENGL | SDL_WINDOW_BORDERLESS | SDL_WINDOW_RESIZABLE |
+                   SDL_WINDOW_ALWAYS_ON_TOP | SDL_WINDOW_ALLOW_HIGHDPI;
+    app.watchWow = opts.watchWow;
+    if (opts.watchWow) flags |= SDL_WINDOW_HIDDEN;
+    app.window = SDL_CreateWindow("HermesVale",
+                                  opts.windowX >= 0 ? opts.windowX : SDL_WINDOWPOS_CENTERED,
+                                  opts.windowY >= 0 ? opts.windowY : SDL_WINDOWPOS_CENTERED,
+                                  winW, winH, flags);
+    if (!app.window) {
+        std::fprintf(stderr, "window creation failed: %s\n", SDL_GetError());
+        SDL_Quit();
+        return 1;
+    }
+    SDL_SetWindowMinimumSize(app.window, 440, 120);
+    SDL_SetWindowHitTest(app.window, hitTest, nullptr);
+    app.expandedW = winW;
+    app.expandedH = winH;
+
+    SDL_GLContext gl = SDL_GL_CreateContext(app.window);
+    if (!gl) {
+        std::fprintf(stderr, "OpenGL context failed: %s\n", SDL_GetError());
+        SDL_DestroyWindow(app.window);
+        SDL_Quit();
+        return 1;
+    }
+    SDL_GL_MakeCurrent(app.window, gl);
+    SDL_GL_SetSwapInterval(1);
+
+    IMGUI_CHECKVERSION();
+    ImGui::CreateContext();
+    ImGuiIO& io = ImGui::GetIO();
+    io.IniFilename = nullptr;
+    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+
+    ImFont* regular = nullptr;
+    ImFont* bold = nullptr;
+    {
+        const std::string fr = findFont(false);
+        const std::string fb = findFont(true);
+        ImFontConfig fc;
+        fc.OversampleH = 2;
+        if (!fr.empty()) regular = io.Fonts->AddFontFromFileTTF(fr.c_str(), 16.0f, &fc);
+        if (!regular) regular = io.Fonts->AddFontDefault();
+        if (!fb.empty()) bold = io.Fonts->AddFontFromFileTTF(fb.c_str(), 17.0f, &fc);
+        if (!bold) bold = regular;
+    }
+
+    ImGui_ImplSDL2_InitForOpenGL(app.window, gl);
+    ImGui_ImplOpenGL3_Init("#version 130");
+
+    app.worker = std::make_unique<BotWorker>();
+    refreshSources(app, true, 0.0);
+
+    if (opts.demoState) {
+        app.chat.push_back({ChatEntry::Who::User, "You", "/quest", false, 0, {}, {}});
+        app.chat.push_back({ChatEntry::Who::Bot, "Overlay", formatQuestSummary(currentContext(app)), false, 0, {}, {}});
+        app.chat.push_back({ChatEntry::Who::User, "You", "Hey, where's Mankrik's wife?", false, 0, {}, {}});
+        app.chat.push_back({ChatEntry::Who::Bot, app.bot().name, demoAnswer("Hey, where's Mankrik's wife?", currentContext(app)), false, 0, {}, {}});
+        app.chat.push_back({ChatEntry::Who::Alert, "Quest accepted: Lost in Battle",
+                            "Level 25 quest in The Barrens", false, 0, "Quest",
+                            "I just accepted the quest \"Lost in Battle\". Where should I go?"});
+    } else {
+        std::string hello = app.bot().kind == BotKind::Demo
+                                ? "Demo / Offline mode. Ask a question or try /help, /wowhead, /ah, /quest, /combat."
+                                : "Ready. Questions go to " + app.bot().name + " with live context. Try /help for commands.";
+        app.chat.push_back({ChatEntry::Who::Bot, app.bot().name, hello, false, 0, {}, {}});
+    }
+
+    // Show/hide hotkey and the --toggle channel.
+    std::atomic<int> toggleRequests{0};
+    HotkeySpec hotkey;
+    {
+        std::string wanted = !opts.hotkey.empty() ? opts.hotkey
+                             : !app.config.hudHotkey.empty() ? app.config.hudHotkey
+                                                             : kDefaultHotkey;
+        std::string err;
+        if (!parseHotkey(wanted, hotkey, err)) {
+            std::cerr << "hotkey: " << err << "; using " << kDefaultHotkey << "\n";
+            parseHotkey(kDefaultHotkey, hotkey, err);
+        }
+    }
+    ToggleServer toggleServer;
+    {
+        std::string detail;
+        if (!toggleServer.start(&toggleRequests, detail) && opts.watchWow) {
+            std::cerr << "watch-wow: " << detail << "; exiting\n";
+            toggleServer.stop();
+            ImGui_ImplOpenGL3_Shutdown();
+            ImGui_ImplSDL2_Shutdown();
+            ImGui::DestroyContext();
+            SDL_GL_DeleteContext(gl);
+            SDL_DestroyWindow(app.window);
+            SDL_Quit();
+            return 0;
+        }
+    }
+    HotkeyListener hotkeys;
+    const HotkeyStatus hk = hotkeys.start(hotkey, &toggleRequests);
+    std::cout << "hotkey: " << hk.detail << " [" << hotkeyBackendName(hk.backend) << "]" << std::endl;
+
+    int seenToggles = 0;
+    auto setVisible = [&](bool show) {
+        if (show == app.visible) return;
+        app.visible = show;
+        if (show) {
+            SDL_ShowWindow(app.window);
+            SDL_RaiseWindow(app.window);
+        } else {
+            SDL_HideWindow(app.window);
+        }
+        std::cout << "hud: " << (show ? "shown" : "hidden") << std::endl;
+    };
+    double lastWowCheck = -10.0;
+    bool wowSeen = false;
+    if (opts.watchWow) {
+        app.visible = false;
+        app.wowRunning = wowIsRunning();
+        wowSeen = app.wowRunning;
+        std::cout << "watch-wow: waiting" << (app.wowRunning ? " (WoW is running; HUD hidden until " + hotkey.display + ")"
+                                                             : " for WoW to start")
+                  << std::endl;
+    }
+
+    const auto startTime = Clock::now();
+    float lastOpacity = -1.0f;
+    bool wasCollapsed = false;
+    int frame = 0;
+
+    while (app.running) {
+        SDL_Event e;
+        const bool busy = app.worker->busy();
+        const int waitMs = busy ? 16 : 100;
+        if (frame == 0 ? SDL_PollEvent(&e) : SDL_WaitEventTimeout(&e, waitMs)) {
+            do {
+                ImGui_ImplSDL2_ProcessEvent(&e);
+                if (e.type == SDL_QUIT) app.running = false;
+                if (e.type == SDL_WINDOWEVENT && e.window.event == SDL_WINDOWEVENT_CLOSE &&
+                    e.window.windowID == SDL_GetWindowID(app.window))
+                    app.running = false;
+                if (e.type == SDL_KEYDOWN && e.key.keysym.sym == SDLK_ESCAPE && !io.WantTextInput) {
+                    if (app.watchWow) app.hideRequested = true;
+                    else app.running = false;
+                }
+            } while (SDL_PollEvent(&e));
+        }
+        ++frame;
+
+        const double elapsed = std::chrono::duration<double>(Clock::now() - startTime).count();
+        if (opts.exitAfterSeconds > 0 && elapsed >= opts.exitAfterSeconds) app.running = false;
+
+        const int toggles = toggleRequests.load();
+        if (toggles != seenToggles) {
+            seenToggles = toggles;
+            setVisible(!app.visible);
+        }
+        if (app.hideRequested) {
+            app.hideRequested = false;
+            setVisible(false);
+        }
+        if (opts.watchWow && elapsed - lastWowCheck >= 1.0) {
+            lastWowCheck = elapsed;
+            const bool now = wowIsRunning();
+            if (now != app.wowRunning) {
+                app.wowRunning = now;
+                if (now) {
+                    wowSeen = true;
+                    std::cout << "watch-wow: WoW started; HUD stays hidden until " << hotkey.display << std::endl;
+                } else {
+                    std::cout << "watch-wow: WoW exited; hiding HUD" << std::endl;
+                    setVisible(false);
+                }
+            }
+        }
+        (void)wowSeen;
+
+        if (elapsed - app.lastPoll > 1.0) {
+            app.lastPoll = elapsed;
+            refreshSources(app, false, elapsed);
+        }
+        pollGameChat(app);
+        if (app.showForGameQuestion) {
+            app.showForGameQuestion = false;
+            if (!app.visible) setVisible(true);
+        }
+        collectReplies(app);
+
+        // Collapsed: shrink to header + context strip.
+        if (app.collapsed != wasCollapsed) {
+            if (app.collapsed) {
+                const float scale = io.DisplayFramebufferScale.y > 0 ? 1.0f : 1.0f;
+                SDL_SetWindowSize(app.window, app.expandedW,
+                                  static_cast<int>((kHeaderH + ImGui::GetFrameHeight() + 10.0f) * scale));
+            }
+            wasCollapsed = app.collapsed;
+        }
+        if (std::fabs(app.opacity - lastOpacity) > 0.001f) {
+            SDL_SetWindowOpacity(app.window, app.opacity);
+            lastOpacity = app.opacity;
+        }
+
+        if (!app.visible) continue;
+
+        ImGui_ImplOpenGL3_NewFrame();
+        ImGui_ImplSDL2_NewFrame();
+        ImGui::NewFrame();
+        applyTheme(1.0f);
+        drawFrame(app, bold, elapsed);
+        ImGui::Render();
+
+        int dw, dh;
+        SDL_GL_GetDrawableSize(app.window, &dw, &dh);
+        glViewport(0, 0, dw, dh);
+        glClearColor(0, 0, 0, 0);
+        glClear(GL_COLOR_BUFFER_BIT);
+        ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+        SDL_GL_SwapWindow(app.window);
+    }
+
+    hotkeys.stop();
+    toggleServer.stop();
+    app.worker.reset();
+    ImGui_ImplOpenGL3_Shutdown();
+    ImGui_ImplSDL2_Shutdown();
+    ImGui::DestroyContext();
+    SDL_GL_DeleteContext(gl);
+    SDL_DestroyWindow(app.window);
+    SDL_Quit();
+
+    if (!demoRoot.empty()) {
+        std::error_code ec;
+        fs::remove_all(demoRoot, ec);
+    }
+    return 0;
+}
+
+}  // namespace hv
