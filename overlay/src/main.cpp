@@ -499,6 +499,24 @@ int selfTest(const std::string& wowRoot, const std::string& configPath, const fs
                       leads(hv::buildRequestBody(oc.bots[1], "hi", snapBlock), "[HermesVale other]\\n\\n") &&
                       oc.bots[1].playerName == "Sam",
                   "hermes header: custom header overrides, per-bot header wins over global");
+            const hv::SnapshotResult rs = hv::parseSavedVariables(
+                "HermesValeDB = {[\"character\"] = {[\"name\"] = \"Tharok\", [\"realm\"] = \"Realm\", "
+                "[\"class\"] = \"Warrior\", [\"faction\"] = \"Horde\", [\"level\"] = 24, "
+                "[\"race\"] = \"Tauren\", [\"raceFile\"] = \"Tauren\", [\"sex\"] = \"male\"}}");
+            hv::GameContext rc;
+            rc.hasSnapshot = rs.ok;
+            rc.snapshot = rs.snapshot;
+            const std::string raceBlock = hv::buildContextBlock(rc);
+            check(rs.ok && rs.snapshot.race == "Tauren" && rs.snapshot.raceFile == "Tauren" && rs.snapshot.sex == "male",
+                  "SavedVariables: character race, raceFile, sex");
+            check(raceBlock.find("\nRace: Tauren (male)\n") != std::string::npos,
+                  "context block: Race line with sex");
+            check(leads(hv::buildRequestBody(pc.bots[0], "hi", raceBlock),
+                        "[HermesVale in-game HUD " + dash + " Pat is playing the character Tharok (Warrior, Horde, Tauren) "
+                        "in WoW Forever. Reply for a small in-game overlay.]\\n\\n"),
+                  "hermes header: race from the snapshot joins class and faction");
+            check(snapBlock.find("Race:") == std::string::npos,
+                  "context block: no Race line when the addon snapshot has no race");
         }
 
         // chat-log bridge parser (including BGM coexistence check)

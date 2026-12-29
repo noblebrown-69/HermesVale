@@ -66,6 +66,14 @@ end
 local function snapshotCharacter()
     local className, classFile = safe(UnitClass, "player")
     local faction = safe(UnitFactionGroup, "player")
+    local raceName, raceFile = safe(UnitRace, "player")
+    local sex
+    local sexID = safe(UnitSex, "player")
+    if sexID == 2 then
+        sex = "male"
+    elseif sexID == 3 then
+        sex = "female"
+    end
     return {
         name = safe(UnitName, "player"),
         realm = safe(GetRealmName),
@@ -73,6 +81,9 @@ local function snapshotCharacter()
         classFile = classFile,
         level = safe(UnitLevel, "player"),
         faction = faction,
+        race = raceName,
+        raceFile = raceFile,
+        sex = sex,
     }
 end
 

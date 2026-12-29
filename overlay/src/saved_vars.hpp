@@ -31,6 +31,9 @@ struct Snapshot {
     std::string klass;           // localized class name
     std::string classFile;
     std::string faction;
+    std::string race;              // localized race name
+    std::string raceFile;
+    std::string sex;               // "male", "female", or empty
     int level = 0;
 
     std::string zone;

@@ -245,6 +245,9 @@ SnapshotResult parseSavedVariables(const std::string& text) {
         s.klass = str(c->get("class"));
         s.classFile = str(c->get("classFile"));
         s.faction = str(c->get("faction"));
+        s.race = str(c->get("race"));
+        s.raceFile = str(c->get("raceFile"));
+        s.sex = str(c->get("sex"));
         s.level = static_cast<int>(num(c->get("level")));
     }
     if (const Value* z = root.get("zone")) {

@@ -412,15 +412,33 @@ CharacterLine parseCharacterLine(const std::string& block) {
 std::string buildHermesHeader(const BotProfile& bot, const std::string& contextBlock) {
     if (!bot.header.empty()) return bot.header;
     const CharacterLine c = parseCharacterLine(contextBlock);
+    std::string race;
+    {
+        const std::string marker = "\nRace: ";
+        const auto at = contextBlock.find(marker);
+        if (at != std::string::npos) {
+            const auto start = at + marker.size();
+            auto end = contextBlock.find('\n', start);
+            if (end == std::string::npos) end = contextBlock.size();
+            race = trim(contextBlock.substr(start, end - start));
+            const auto paren = race.find(" (");
+            if (paren != std::string::npos) race = trim(race.substr(0, paren));
+            if (race == "?") race.clear();
+        }
+    }
     const std::string player = bot.playerName.empty() ? std::string("the player") : bot.playerName;
     std::string h = "[HermesVale in-game HUD \xe2\x80\x94 ";
     if (!c.name.empty()) {
         h += player + " is playing the character " + c.name;
-        if (!c.klass.empty() || !c.faction.empty()) {
+        if (!c.klass.empty() || !c.faction.empty() || !race.empty()) {
             h += " (";
             if (!c.klass.empty()) h += c.klass;
             if (!c.klass.empty() && !c.faction.empty()) h += ", ";
             if (!c.faction.empty()) h += c.faction;
+            if (!race.empty()) {
+                if (!c.klass.empty() || !c.faction.empty()) h += ", ";
+                h += race;
+            }
             h += ")";
         }
     } else if (!bot.playerName.empty()) {
@@ -851,6 +869,11 @@ std::string buildContextBlock(const GameContext& ctx) {
         o << ", level " << s.level << " " << s.klass;
         if (!s.faction.empty()) o << " (" << s.faction << ")";
         o << "\n";
+        if (!s.race.empty() || !s.sex.empty()) {
+            o << "Race: " << (s.race.empty() ? "?" : s.race);
+            if (!s.sex.empty()) o << " (" << s.sex << ")";
+            o << "\n";
+        }
         o << "Zone: " << (s.zone.empty() ? "?" : s.zone);
         if (!s.subzone.empty() && s.subzone != s.zone) o << " / " << s.subzone;
         if (s.hasCoords) {

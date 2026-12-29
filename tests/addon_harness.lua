@@ -120,6 +120,8 @@ function UnitName() return "Tester" end
 function UnitClass() return "Warrior", "WARRIOR" end
 function UnitLevel() return 20 end
 function UnitFactionGroup() return "Horde" end
+function UnitRace() return "Tauren", "Tauren" end
+function UnitSex() return 2 end
 function GetRealmName() return "TestRealm" end
 function GetZoneText() return "The Barrens" end
 function GetSubZoneText() return "The Crossroads" end
@@ -402,6 +404,8 @@ check(helpHotkey, "/hv help mentions the HUD hotkey")
 
 -- snapshot still recorded
 check(HermesValeDB.character and HermesValeDB.character.name == "Tester", "snapshot still records the character")
+check(HermesValeDB.character and HermesValeDB.character.race == "Tauren" and HermesValeDB.character.raceFile == "Tauren"
+    and HermesValeDB.character.sex == "male", "snapshot records race and sex")
 check(HermesValeDB.minimapAngle ~= nil, "snapshot keeps minimap settings")
 
 -- ---- missing optional APIs (defensive feature detection) -------------------
