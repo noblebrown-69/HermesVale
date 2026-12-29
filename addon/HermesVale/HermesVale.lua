@@ -5,7 +5,7 @@
 -- No protected calls, no targeting, no network, and no link to the overlay
 -- beyond the SavedVariables file the overlay already reads.
 
-local VERSION = "0.4.1"
+local VERSION = "0.5.2"
 local PREFIX = "|cff57c7a6HermesVale|r: "
 
 -- Must match the overlay's default show/hide hotkey (hud_hotkey in config.ini).
@@ -72,6 +72,15 @@ end
 
 -- ---------------------------------------------------------------- snapshot
 
+-- UnitLevel lags during PLAYER_LEVEL_UP and can fall back to the login level
+-- at logout, so the highest level seen in this session stands.
+local seenLevel = 0
+local function playerLevel(hint)
+    local a, b = plain(safe(UnitLevel, "player"), "number") or 0, plain(hint, "number") or 0
+    seenLevel = math.max(seenLevel, a, b)
+    return seenLevel > 0 and seenLevel or nil
+end
+
 local function snapshotCharacter()
     local className, classFile = safe(UnitClass, "player")
     local faction = safe(UnitFactionGroup, "player")
@@ -88,7 +97,7 @@ local function snapshotCharacter()
         realm = safe(GetRealmName),
         class = className,
         classFile = classFile,
-        level = safe(UnitLevel, "player"),
+        level = playerLevel(),
         faction = faction,
         race = raceName,
         raceFile = raceFile,
@@ -224,7 +233,7 @@ end
 -- journals only the growth since it last looked.
 local xpLast, xpZone, xpClock
 function HV.TrackXP()
-    local xp, max, level = plain(safe(UnitXP, "player"), "number"), plain(safe(UnitXPMax, "player"), "number"), safe(UnitLevel, "player")
+    local xp, max, level = plain(safe(UnitXP, "player"), "number"), plain(safe(UnitXPMax, "player"), "number"), playerLevel()
     local now, name = safe(time), safe(UnitName, "player")
     if not (xp and max and max > 0 and level and now and name) then return nil end
     local d = db()
@@ -799,7 +808,7 @@ function HV.LiveStatePayload()
         lines[#lines + 1], size = line, size + #line + 1
         return true
     end
-    add(table.concat({ "S", plain(safe(UnitName, "player"), "string") or "", safe(UnitLevel, "player") or 0,
+    add(table.concat({ "S", plain(safe(UnitName, "player"), "string") or "", playerLevel() or 0,
         xpLast and xpLast.xp or 0, xpLast and xpLast.max or 0, field(zone or safe(GetZoneText)) }, "|"))
     local row = book and book[zone]
     if row then add(table.concat({ "X", row.xp, row.secs }, "|")) end
@@ -841,6 +850,13 @@ function HV.SendLiveState()
     local ok, body = pcall(HV.LiveStatePayload)
     if not ok or not body then return false end
     return HV.PixelSend(7, 0, body)
+end
+
+-- One short page with just the level, so the HUD is right without a question.
+function HV.SendLevel()
+    local name, level = plain(safe(UnitName, "player"), "string"), playerLevel()
+    if not (name and level) then return false end
+    return HV.PixelSend(7, 0, table.concat({ "S", name, level, 0, 0, "" }, "|"))
 end
 
 function HV.SendQuestion(text)
@@ -1732,14 +1748,20 @@ frame:RegisterEvent("ZONE_CHANGED_NEW_AREA")
 frame:RegisterEvent("QUEST_LOG_UPDATE")
 frame:RegisterEvent("PLAYER_LOGOUT")
 frame:RegisterEvent("PLAYER_XP_UPDATE")
+frame:RegisterEvent("PLAYER_LEVEL_UP")
 
-frame:SetScript("OnEvent", function(_, event)
-    if event == "PLAYER_XP_UPDATE" then
+frame:SetScript("OnEvent", function(_, event, arg1)
+    if event == "PLAYER_LEVEL_UP" then
+        playerLevel(arg1)
+        snapshot("levelup")
+        HV.SendLevel()
+    elseif event == "PLAYER_XP_UPDATE" then
         HV.TrackXP()
     elseif event == "PLAYER_LOGOUT" then
         snapshot("logout")
     elseif event == "PLAYER_LOGIN" then
         scheduleSnapshot("login")
+        if C_Timer and C_Timer.After then C_Timer.After(8, HV.SendLevel) end   -- once the HUD is watching
         if db().layout ~= 5 then
             db().layout = 5
             db().minimapHidden = false

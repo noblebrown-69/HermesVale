@@ -326,7 +326,7 @@ bool parseAppConfig(const std::string& text, AppConfig& out, std::string& error)
         } else if (key == "debrief_idle_minutes") {
             out.debriefIdleMinutes = std::clamp(std::atoi(value.c_str()), 2, 240);
         } else if (key == "auto_wowhead") {
-            out.autoWowhead = parseBool(value, out.autoWowhead);
+            // Retired in v0.5.2: the HUD no longer queries Wowhead. Accepted so old configs stay quiet.
         } else if (key == "builtin_bots") {
             out.builtinBots = parseBool(value, out.builtinBots);
         } else if (key == "ah_api_url") {
@@ -626,7 +626,7 @@ bool parseSlashCommand(const std::string& input, std::string& cmd, std::string& 
 std::string slashHelpText() {
     return "Slash commands:\n"
            "  /help              show this command list\n"
-           "  /wowhead <query>   search Wowhead Classic (alias: /wh)\n"
+           "  /wowhead <query>   link to a Wowhead Forever search (alias: /wh)\n"
            "  /ah <item>         look up Auction House price\n"
            "  /quest             summarize active quests with Wowhead links\n"
            "  /combat            summarize this session's combat\n"
@@ -666,14 +666,8 @@ bool runSlashCommand(const std::string& input, const GameContext& ctx,
             replyOut = "Usage: /wowhead <quest, item, NPC, or spell>";
             return true;
         }
-        if (!allowNetwork) {
-            okOut = true;
-            replyOut = "Wowhead Classic search: https://www.wowhead.com/classic/search?q=" + urlEncode(arg);
-            return true;
-        }
-        const WowheadResult r = lookupWowhead(arg, 4, 10);
-        okOut = r.ok;
-        replyOut = formatWowheadResult(r);
+        okOut = true;
+        replyOut = "Wowhead Forever search: https://www.wowhead.com/forever/search?q=" + urlEncode(arg);
         return true;
     }
     if (cmd == "ah" || cmd == "price") {
@@ -973,6 +967,7 @@ std::string buildContextBlock(const GameContext& ctx) {
         if (!ctx.debrief) o << "Active quests (" << s.quests.size() << "):\n";
         for (const auto& q : s.quests) {
             o << "- " << q.title;
+            if (q.questID > 0) o << " [#" << q.questID << "]";
             if (q.level) o << " [L" << q.level << "]";
             if (q.complete) o << " (complete" << (ctx.tracked && !q.turnIn.empty() ? ": " + q.turnIn : std::string()) << ")";
             else if (!q.objectives.empty()) o << ": " << questProgress(q);
@@ -1205,21 +1200,6 @@ void BotWorker::run() {
             reply.text = demoAnswer(job.question, job.ctx);
         } else if (job.bot.kind == BotKind::HermesLocal) {
             std::string enrichedCtx = job.ctx.debrief ? job.contextBlock : matchQuestReferences(loadQuestData(job.lookupCfg), job.question) + "\n" + job.contextBlock;
-            if (job.lookupCfg.autoWowhead && !job.ctx.debrief) {
-                const std::string q = extractLookupQuery(job.question);
-                if (!q.empty()) {
-                    const WowheadResult wh = lookupWowhead(q, 2, 5);
-                    if (wh.ok && !wh.hits.empty()) {
-                        enrichedCtx += "\n[Wowhead Classic references]\n";
-                        for (const auto& h : wh.hits) {
-                            enrichedCtx += "- [" + h.category + " #" + std::to_string(h.id) + "] " +
-                                           h.name + " (" + h.url + ")";
-                            if (!h.summary.empty()) enrichedCtx += ": " + h.summary;
-                            enrichedCtx += "\n";
-                        }
-                    }
-                }
-            }
             enrichedCtx = notes() + enrichedCtx + voiceRules(job.bot, job.ctx);
             if (job.ctx.debrief) job.bot.persona.clear();   // persona closers do not belong in a debrief
             const std::string endpoint = resolveHermesEndpoint(job.bot);
@@ -1298,21 +1278,6 @@ void BotWorker::run() {
             if (mon && !held.kind.empty() && !held.botName.empty()) mon->post(std::move(held));
         } else if (job.bot.kind == BotKind::Discord) {
             std::string enrichedCtx = matchQuestReferences(loadQuestData(job.lookupCfg), job.question) + "\n" + job.contextBlock;
-            if (job.lookupCfg.autoWowhead) {
-                const std::string q = extractLookupQuery(job.question);
-                if (!q.empty()) {
-                    const WowheadResult wh = lookupWowhead(q, 2, 5);
-                    if (wh.ok && !wh.hits.empty()) {
-                        enrichedCtx += "\n[Wowhead Classic references]\n";
-                        for (const auto& h : wh.hits) {
-                            enrichedCtx += "- [" + h.category + " #" + std::to_string(h.id) + "] " +
-                                           h.name + " (" + h.url + ")";
-                            if (!h.summary.empty()) enrichedCtx += ": " + h.summary;
-                            enrichedCtx += "\n";
-                        }
-                    }
-                }
-            }
             if (mon && extractDiscordUserId(job.bot.discordUserId) == extractDiscordUserId(mon->reviewerId())) mon = nullptr;   // do not have the reviewer review itself
             enrichedCtx = notes() + enrichedCtx;
             const DiscordAskResult dr = askDiscordBot(
@@ -1325,23 +1290,7 @@ void BotWorker::run() {
         } else if (job.bot.url.empty()) {
             reply.text = job.bot.name + " has no url in config.ini.";
         } else {
-            // Optional Wowhead context enrichment for live bots.
             std::string enrichedCtx = matchQuestReferences(loadQuestData(job.lookupCfg), job.question) + "\n" + job.contextBlock;
-            if (job.lookupCfg.autoWowhead) {
-                const std::string q = extractLookupQuery(job.question);
-                if (!q.empty()) {
-                    const WowheadResult wh = lookupWowhead(q, 2, 5);
-                    if (wh.ok && !wh.hits.empty()) {
-                        enrichedCtx += "\n[Wowhead Classic references]\n";
-                        for (const auto& h : wh.hits) {
-                            enrichedCtx += "- [" + h.category + " #" + std::to_string(h.id) + "] " +
-                                           h.name + " (" + h.url + ")";
-                            if (!h.summary.empty()) enrichedCtx += ": " + h.summary;
-                            enrichedCtx += "\n";
-                        }
-                    }
-                }
-            }
 
             enrichedCtx = notes() + enrichedCtx;
             HttpRequest req;

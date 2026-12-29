@@ -450,7 +450,7 @@ struct App {
 
     const BotProfile& bot() const { return config.bots[static_cast<std::size_t>(activeBot)]; }
     LookupConfig lookupConfig() const {
-        return LookupConfig{config.autoWowhead, config.ahApiUrl, config.armoryUrl,
+        return LookupConfig{config.ahApiUrl, config.armoryUrl,
                             config.warcraftlogsUrl, foreverDir, opts.exeDir};
     }
 };
@@ -682,10 +682,15 @@ void pollGameChat(App& app) {
             app.lastDockPoll = -10.0;
             std::cout << "pixel-bridge: dock nudge " << msg.nudgeX << "," << msg.nudgeY << std::endl;
             return;
-        case PixelMsgType::LiveState:
+        case PixelMsgType::LiveState: {
+            const int before = app.tracker.view().level;
             app.tracker.applyLiveState(msg.text, static_cast<long long>(std::time(nullptr)));
-            std::cout << "pixel-bridge: live state" << std::endl;
+            const int level = app.tracker.view().level;
+            std::cout << "pixel-bridge: live state, level " << level << std::endl;
+            if (level != before && !app.opts.demoState && app.tracker.save())
+                std::cout << "journal: wrote " << app.tracker.journalPath().string() << std::endl;
             return;
+        }
         case PixelMsgType::Question:
             break;
     }
@@ -1076,7 +1081,7 @@ void drawContextStrip(App& app) {
     // Candidate left texts, most detailed first; the first that fits is drawn.
     std::vector<std::string> lefts;
     if (app.hasSnapshot) {
-        const Snapshot& s = app.snapshot;
+        const Snapshot& s = app.tracker.view().valid ? app.tracker.view() : app.snapshot;   // live state beats the saved file
         const std::string who = (s.name.empty() ? "?" : s.name) + "  \xC2\xB7  Lv " + std::to_string(s.level) + " " + s.klass;
         const std::string place = s.subzone.empty() ? s.zone : s.subzone;
         const std::string quests = std::to_string(s.quests.size()) + (s.quests.size() == 1 ? " quest" : " quests");

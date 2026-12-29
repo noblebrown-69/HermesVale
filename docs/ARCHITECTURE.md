@@ -130,7 +130,7 @@ live state (7) ┘   (overlay/src/combat_insight)   ├─> insights ───�
 | M3 | Combat-log tailer and `SavedVariables` reader | shared | Context snapshot updates live while playing |
 | M4 | Addon: bags, gear, talents; `/hv log` to toggle combat logging | either | Snapshot contains bags and gear after `/reload` |
 | M5 | Bot router: local OpenAI-compatible endpoint first, then Grok Bot webhook | shared | A typed question returns an answer in the HUD |
-| M6 | Lookups: Wowhead, Armory/Warcraft Logs, Auction House data | shared | Answers cite looked-up data |
+| M6 | Lookups: Armory/Warcraft Logs, Auction House data | shared | Answers cite looked-up data |
 | M7 | Packaging: Linux AppImage, portable Windows `.exe` | split by platform | Single file runs on a clean machine of each OS |
 
 ## Safety boundary (applies to every milestone)

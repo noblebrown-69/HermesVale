@@ -165,6 +165,7 @@ for _, f in ipairs(frames) do
 end
 check(events ~= nil, "event frame registers PLAYER_LOGIN")
 events.scripts.OnEvent(events, "PLAYER_LOGIN")
+for _ = 1, 6 do events.scripts.OnUpdate(events, 0.5) end   -- let the login level frame pass
 
 -- ---- minimap button --------------------------------------------------------
 local btn = HermesValeMinimapButton
@@ -637,6 +638,14 @@ local many = HV.LiveStatePayload() or ""
 check(many:find("O|901|2|monster|4|1/4 Razormane Hunter slain", 1, true) and #many <= 540, "live state: every objective is described within three pages")
 local rest = HV.LiveStatePayload() or ""
 check(rest:find("Q|906|", 1, true) and not rest:find("Q|901|", 1, true), "live state: quests that did not fit follow next time")
+for _ = 1, 40 do tick(0.5) end
+events.scripts.OnEvent(events, "PLAYER_LEVEL_UP", 21)   -- UnitLevel still says 20
+tick(0.01)
+local up = decodeStrip()
+check(events.events.PLAYER_LEVEL_UP and up and up.kind == 7 and up.payload == "S|Tester|21|0|0|", "level: PLAYER_LEVEL_UP is sent to the HUD at once")
+check(HermesValeDB.character.level == 21, "level: the level-up event beats a lagging UnitLevel")
+events.scripts.OnEvent(events, "PLAYER_LOGOUT")
+check(HermesValeDB.character.level == 21, "level: a stale UnitLevel at logout keeps the reached level")
 function UnitXP() return "<secret>" end
 check(HV.TrackXP() == nil, "xp: secret values are ignored")
 issecretvalue = nil

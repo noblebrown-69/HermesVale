@@ -1,6 +1,5 @@
 #pragma once
 // External WoW Classic / Forever lookups (read-only HTTP & local scan):
-//   - Wowhead Classic suggestions & tooltip snippets (with TTL cache)
 //   - Configurable Auction House JSON API + optional local SavedVariables scan
 //   - Armory / WarcraftLogs URL templates and character/quest/combat formatters
 
@@ -18,38 +17,6 @@ std::string urlEncode(const std::string& s);
 
 // Strips HTML tags and decodes common entities into clean plain text.
 std::string stripHtmlAndEntities(const std::string& s);
-
-struct WowheadHit {
-    int type = 0;            // 1=NPC, 2=Object, 3=Item, 5=Quest, 6=Spell, 7=Zone, ...
-    long long id = 0;
-    std::string name;
-    std::string category;    // "Quest", "Item", "NPC", "Spell", ...
-    std::string url;         // https://www.wowhead.com/classic/<slug>=<id>
-    std::string summary;     // short plain-text description/tooltip snippet
-    std::string footer;      // e.g. "Level: 20"
-};
-
-struct WowheadResult {
-    bool ok = false;
-    std::string query;
-    std::string effectiveQuery;
-    std::string searchUrl;
-    std::vector<WowheadHit> hits;
-    std::string error;
-    bool fromCache = false;
-};
-
-// Parses Wowhead Classic suggestions-template JSON (offline testable).
-std::vector<WowheadHit> parseWowheadSuggestions(const std::string& json, int maxHits = 5);
-
-// Parses Wowhead tooltip JSON ({"name":..., "tooltip":...}) into plain text.
-std::string parseWowheadTooltip(const std::string& json);
-
-// Queries Wowhead Classic (uses a short in-memory TTL cache).
-WowheadResult lookupWowhead(const std::string& query, int maxHits = 5, int timeoutSec = 10);
-
-// Formats a WowheadResult for chat or CLI display.
-std::string formatWowheadResult(const WowheadResult& r);
 
 // ---- Auction House ----------------------------------------------------------
 
@@ -93,9 +60,5 @@ std::string formatCharacterStatus(const GameContext& ctx, const std::string& arm
                                   const std::string& wclUrl);
 std::string formatQuestSummary(const GameContext& ctx);
 std::string formatCombatSummary(const GameContext& ctx);
-
-// Extracts a short Wowhead lookup query from a natural-language WoW question
-// (empty when the question doesn't look like an entity/quest/item lookup).
-std::string extractLookupQuery(const std::string& question);
 
 }  // namespace hv

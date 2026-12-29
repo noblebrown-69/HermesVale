@@ -61,7 +61,6 @@ struct AppConfig {
     float textBrightness = 1.0f;
     std::string wowRoot;
     bool watchMode = false;    // opt-in proactive Watch; off by default
-    bool autoWowhead = true;
     bool builtinBots = false;
     std::string ahApiUrl;
     std::string armoryUrl;
@@ -80,7 +79,6 @@ struct AppConfig {
 };
 
 struct LookupConfig {
-    bool autoWowhead = true;
     std::string ahApiUrl;
     std::string armoryUrl;
     std::string warcraftlogsUrl;

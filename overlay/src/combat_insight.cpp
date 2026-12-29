@@ -213,6 +213,7 @@ void CombatTracker::configure(const fs::path& dir, std::vector<QuestEntry> data)
         save();
         dir_ = dir;
         load();
+        if (liveLevel_ > base_.level) base_.level = liveLevel_;
         absorbXp(0);
     }
     rebuild();
@@ -259,7 +260,9 @@ void CombatTracker::setSnapshot(const Snapshot& s) {
     base_ = s;
     settled_.clear();
     liveCounts_.clear();
-    if (other) load();
+    if (other) { liveLevel_ = 0; liveNow_ = false; load(); }
+    // The client can report an old level at logout, so a remembered higher one holds until the addon speaks.
+    if (liveNow_ || liveLevel_ > base_.level) base_.level = liveLevel_;
     absorbXp(s.updated);
     rebuild();
     if (other) {
@@ -283,7 +286,12 @@ void CombatTracker::applyLiveState(const std::string& payload, long long now) {
                 setSnapshot(fresh);
             }
             ok = true;
-            if (num(f[2]) > 0) base_.level = static_cast<int>(std::min(num(f[2]), 1000LL));
+            if (num(f[2]) > 0) {
+                const int level = static_cast<int>(std::min(num(f[2]), 1000LL));
+                if (level != liveLevel_ && (liveLevel_ || level != base_.level)) { liveLevel_ = level; dirty_ = true; }
+                liveNow_ = liveLevel_ == level;
+                base_.level = level;
+            }
             if (num(f[4]) > 0) { base_.xp = num(f[3]); base_.xpMax = num(f[4]); }
             if (!f[5].empty() && f[5] != base_.zone) { base_.zone = f[5]; base_.subzone.clear(); base_.hasCoords = false; }
         } else if (!ok) {
@@ -753,6 +761,7 @@ std::string CombatTracker::journalText() const {
     const std::string name = clean(base_.name, 30);
     std::string o = "# Combat journal of " + name + " (HermesVale)\n" + "History of " + name + ". Times are UTC. Bookmark " + to_string(std::max(mark_, session_.end)) +
         (debriefMark_ ? ", debriefed through " + to_string(debriefMark_) : "") + "\n";
+    if (liveLevel_ > 0) o += "Current level of " + name + ": " + to_string(liveLevel_) + "\n";
     o += "\n## Deaths and close calls\n";
     for (std::size_t i = history_.size() > 12 ? history_.size() - 12 : 0; i < history_.size(); ++i) {
         const Mishap& m = history_[i];
@@ -787,6 +796,7 @@ std::string CombatTracker::journalText() const {
 void CombatTracker::load() {
     mobs_.clear(); xp_.clear(); xpSeen_.clear(); history_.clear(); sessions_.clear();
     mark_ = debriefMark_ = 0;
+    if (!liveNow_) liveLevel_ = 0;
     dirty_ = false;
     const fs::path p = journalPath();
     if (p.empty()) return;
@@ -796,6 +806,7 @@ void CombatTracker::load() {
         line = trim(line);
         if (starts(line, "History of ") && line.rfind("Bookmark ") != std::string::npos) mark_ = num(line.substr(line.rfind("Bookmark ") + 9));
         if (starts(line, "History of ") && line.find(", debriefed through ") != std::string::npos) debriefMark_ = num(line.substr(line.find(", debriefed through ") + 20));
+        if (!liveNow_ && starts(line, "Current level of ") && line.rfind(": ") != std::string::npos) liveLevel_ = static_cast<int>(std::min(num(line.substr(line.rfind(": ") + 2)), 1000LL));
         if (!starts(line, "- ") || line.size() > 400) continue;
         const auto f = split(line.substr(2), " | ");
         if (f.size() != 5) continue;

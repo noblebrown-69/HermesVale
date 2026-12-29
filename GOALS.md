@@ -17,3 +17,8 @@
 2. No post exceeds 2000 characters and only the reviewer is pinged, on the first part (`--self-test`).
 3. Only the configured reviewer's reply is accepted; at most 3 notes of 300 characters reach the next question, once (`--self-test`).
 4. Nothing is polled while no review is pending, and idle CPU and memory stay close to v0.4.1 (`--self-test`, measured on one display).
+
+## v0.5.2 quest ids and live level
+1. Every quest with an id carries `[#id]` in the context block (`--self-test`).
+2. The HUD makes no network requests to Wowhead; manual links point at Wowhead Forever (`--self-test`).
+3. A level-up reaches the HUD view, context and journal at once, and neither a stale snapshot nor a restart undoes it (`--self-test`, addon harness).

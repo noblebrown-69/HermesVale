@@ -78,7 +78,7 @@ void printUsage() {
               << "  --window-pos <x,y>     initial window position\n"
               << "  --install-addon        install companion addon into _forever_/Interface/AddOns\n"
               << "  --force                allow --install-addon to overwrite existing addon files\n"
-              << "  --wowhead <query>      run a Wowhead Classic lookup from the CLI and exit\n"
+              << "  --live <state>         with --context: apply addon live state first (S|name|level|xp|max|zone)"
               << "  --bot <id>             bot id/name to use with --ask\n"
               << "  --context              print the context block a question would carry and exit\n"
               << "  --replay               replay the whole newest combat log into the journal and exit\n"
@@ -767,35 +767,12 @@ int selfTest(const std::string& wowRoot, const std::string& configPath, const fs
     }
 
 
-    // 7. Wowhead parsing, URL encoding, HTML stripping, and tooltip parsing (offline).
+    // 7. URL encoding and HTML stripping.
     {
         check(hv::urlEncode("Mankrik's Wife") == "Mankrik%27s%20Wife", "urlEncode handles spaces and apostrophes");
         check(hv::stripHtmlAndEntities("<b>Find</b> Mankrik&#39;s wife<br />at &lt;Barrens&gt;.") ==
                   "Find Mankrik's wife at <Barrens>.",
               "stripHtmlAndEntities strips tags and decodes entities");
-
-        const std::string whJson = R"JSON({
-            "search": "Lost in Battle",
-            "results": [
-                {"type": 162, "id": 322468, "name": "Some News Post", "typeName": "News Post", "pinDescription": "News"},
-                {"type": 5, "id": 4921, "name": "Lost in Battle", "typeName": "Quest", "pinFooterText": "Level: 20", "pinDescription": "Find <b>Mankrik&#39;s</b> wife.<br />Return to Crossroads."},
-                {"type": 1, "id": 3432, "name": "Mankrik", "typeName": "NPC", "pinDescription": "Level 15 NPC in The Barrens."}
-            ]
-        })JSON";
-        const auto hits = hv::parseWowheadSuggestions(whJson, 5);
-        check(hits.size() == 2 && hits[0].id == 4921 && hits[0].category == "Quest" &&
-                  hits[0].url == "https://www.wowhead.com/classic/quest=4921" &&
-                  hits[0].summary.find("Mankrik's wife.") != std::string::npos &&
-                  hits[1].url == "https://www.wowhead.com/classic/npc=3432",
-              "Wowhead suggestions parser filters news and extracts Classic URLs");
-
-        const std::string tip = hv::parseWowheadTooltip(
-            R"JSON({"name":"Lost in Battle","tooltip":"<table><tr><td><b>Lost in Battle</b><br />Find Mankrik&#39;s wife</td></tr></table>"})JSON");
-        check(tip.find("Find Mankrik's wife") != std::string::npos, "Wowhead tooltip parser strips HTML");
-        check(hv::extractLookupQuery("Where is \"Lost in Battle\"?") == "Lost in Battle",
-              "extractLookupQuery extracts quoted quest name");
-        check(hv::extractLookupQuery("Who drops Whirlwind Axe?") == "Whirlwind Axe",
-              "extractLookupQuery extracts trigger query");
     }
 
     // 8. Auction House JSON & local Auctionator scan parsing.
@@ -894,7 +871,7 @@ int selfTest(const std::string& wowRoot, const std::string& configPath, const fs
         std::string err2;
         const bool okOn = hv::parseAppConfig("watch_mode = true\n", enabled, err2);
         check(okOn && enabled.watchMode, "config: watch_mode = true enables Watch mode");
-        check(ok && !cfg.watchMode && cfg.autoWowhead && !cfg.ahApiUrl.empty() && !cfg.armoryUrl.empty() &&
+        check(ok && !cfg.watchMode && cfg.warnings.empty() && !cfg.ahApiUrl.empty() && !cfg.armoryUrl.empty() &&
                   !cfg.warcraftlogsUrl.empty(),
               "config parser reads v0.3 watch_mode and lookup URL keys");
 
@@ -918,7 +895,7 @@ int selfTest(const std::string& wowRoot, const std::string& configPath, const fs
                   rep.find("/wowhead") != std::string::npos,
               "slash: /help lists commands");
         check(hv::runSlashCommand("/quest", ctx, lcfg, rep, rok, false) && rok &&
-                  rep.find("quest=4921") != std::string::npos,
+                  rep.find("wowhead.com/forever/quest=4921") != std::string::npos,
               "slash: /quest includes Wowhead quest link");
         check(hv::runSlashCommand("/status", ctx, lcfg, rep, rok, false) && rok &&
                   rep.find("https://armory.example/Blackrock/Tharok") != std::string::npos,
@@ -1246,7 +1223,6 @@ int selfTest(const std::string& wowRoot, const std::string& configPath, const fs
         writeFile(repo / "addon" / "HermesVale" / "QuestData.lua", dataText);
 
         hv::LookupConfig lc;
-        lc.autoWowhead = false;
         lc.foreverDir = forever;
         lc.exeDir = repo / "bin";
         check(hv::loadQuestData(lc).size() == data.size(),
@@ -1555,7 +1531,7 @@ int selfTest(const std::string& wowRoot, const std::string& configPath, const fs
         fillTracked(t, c);
         c.insights = t.takeInsights();
         const std::string block = buildContextBlock(c);
-        check(has(block, "The People's Militia: 6/15 Defias Trapper") && has(block, "Combat this session:") && !has(block, "Recent combat"), "context: carries progress and the summary");
+        check(has(block, "The People's Militia [#12]: 6/15 Defias Trapper") && has(block, "Combat this session:") && !has(block, "Recent combat"), "context: carries progress and the summary");
         GameWatcher w;
         const auto tips = w.update(c, 0, 100);
         check(c.insights.size() == 3 && tips.size() == 2 && tips[0].kind == WatchKind::PlayerDeath && has(tips[0].detail, "Fireball 400") && tips[1].kind == WatchKind::Danger && w.update(c, 0, 101).empty(),
@@ -1694,6 +1670,22 @@ int selfTest(const std::string& wowRoot, const std::string& configPath, const fs
         vc.debrief = true;
         check(voiceRules(bot, vc).empty(), "voice rules: left out of debriefs");
         check(has(buildContextBlock(vc), "Race: Orc") && !has(buildContextBlock(vc), "Human"), "context: race comes from the snapshot");
+        {
+            GameContext qc; qc.hasSnapshot = true; qc.snapshot = snap(t0, 5, 0);
+            check(has(buildContextBlock(qc), "- The People's Militia [#12]: ") && has(buildContextBlock(qc), "- Bandanas [#153]"), "context: quest ids travel with each quest");
+            const fs::path ld = dir.parent_path() / "levels";
+            CombatTracker lv; lv.configure(ld, {}); lv.setSnapshot(snap(t0, 5, 0));
+            lv.applyLiveState("S|Aldric|20|100|10000|", t0 + 10);
+            GameContext lc2; fillTracked(lv, lc2);
+            check(lv.view().level == 20 && lv.view().zone == "Westfall" && has(buildContextBlock(lc2), "level 20 Warrior"), "level: a live level-up reaches the view and the context");
+            check(lv.save() && has(lv.journalText(), "Current level of Aldric: 20"), "level: the journal records the new level");
+            lv.setSnapshot(snap(t0 + 20, 5, 0));
+            check(lv.view().level == 20, "level: a stale snapshot does not undo a live level");
+            CombatTracker lv2; lv2.configure(ld, {}); lv2.setSnapshot(snap(t0 + 20, 5, 0));
+            check(lv2.view().level == 20, "level: the remembered level survives a restart");
+            lv2.applyLiveState("S|Aldric|5|0|0|", t0 + 30);
+            check(lv2.view().level == 5, "level: the live level always wins over the journal");
+        }
         std::error_code ec; fs::remove_all(dir.parent_path().parent_path(), ec);
     }
 
@@ -1723,7 +1715,7 @@ fs::path exeDirectory(const char* argv0) {
 int main(int argc, char** argv) {
     bool version = false, test = false, demo = false, doInstallAddon = false, forceInstall = false;
     bool watchWow = false, doToggle = false, showContext = false, replay = false;
-    std::string wowRoot, configPath, wowheadQuery, askBot, askQuestion;
+    std::string wowRoot, configPath, liveState, askBot, askQuestion;
     hv::HudOptions hud;
     hud.exeDir = exeDirectory(argv[0]);
 
@@ -1752,12 +1744,12 @@ int main(int argc, char** argv) {
             return 0;
         } else if (arg == "--hotkey" && i + 1 < argc) {
             hud.hotkey = argv[++i];
-        } else if ((arg == "--wow-root" || arg == "--config" || arg == "--exit-after" || arg == "--window-pos" || arg == "--wowhead" || arg == "--bot" || arg == "--ask") &&
+        } else if ((arg == "--wow-root" || arg == "--config" || arg == "--exit-after" || arg == "--window-pos" || arg == "--live" || arg == "--bot" || arg == "--ask") &&
                    i + 1 < argc) {
             const std::string value = argv[++i];
             if (arg == "--wow-root") wowRoot = value;
             else if (arg == "--config") configPath = value;
-            else if (arg == "--wowhead") wowheadQuery = value;
+            else if (arg == "--live") liveState = value;
             else if (arg == "--bot") askBot = value;
             else if (arg == "--ask") askQuestion = value;
             else if (arg == "--exit-after") hud.exitAfterSeconds = std::atof(value.c_str());
@@ -1792,12 +1784,6 @@ int main(int argc, char** argv) {
         (ok ? std::cout : std::cerr) << msg << "\n";
         return ok ? 0 : 1;
     }
-    if (!wowheadQuery.empty()) {
-        const hv::WowheadResult r = hv::lookupWowhead(wowheadQuery, 5, 10);
-        std::cout << hv::formatWowheadResult(r) << "\n";
-        return r.ok ? 0 : 1;
-    }
-
     if (!askQuestion.empty() || showContext || replay) {
         hv::AppConfig cfg;
         std::string cfgErr;
@@ -1832,7 +1818,7 @@ int main(int argc, char** argv) {
             ctx.hasSnapshot = sr.ok;
             if (sr.ok) ctx.snapshot = sr.snapshot;
         }
-        hv::LookupConfig lcfg{cfg.autoWowhead, cfg.ahApiUrl, cfg.armoryUrl, cfg.warcraftlogsUrl, d.foreverDir, hud.exeDir};
+        hv::LookupConfig lcfg{cfg.ahApiUrl, cfg.armoryUrl, cfg.warcraftlogsUrl, d.foreverDir, hud.exeDir};
         {
             hv::CombatTracker tracker;
             hv::attachTracker(tracker, cfg, lcfg);
@@ -1840,6 +1826,7 @@ int main(int argc, char** argv) {
             else tracker.setNotBefore(static_cast<long long>(std::time(nullptr)) - 4 * 3600);
             if (replay) ctx.snapshot.updated = 0;   // the ledger cannot be split across past sessions
             if (ctx.hasSnapshot) tracker.setSnapshot(ctx.snapshot);
+            if (!liveState.empty()) tracker.applyLiveState(liveState, static_cast<long long>(std::time(nullptr)));
             if (!d.foreverDir.empty()) {
                 hv::CombatLogTail tail(d.foreverDir / "Logs");
                 auto closeSession = [&] {

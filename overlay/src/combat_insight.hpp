@@ -96,6 +96,8 @@ private:
     long long notBefore_ = 0, mark_ = 0, debriefMark_ = 0, lastActivity_ = 0;
     bool live_ = true, debriefed_ = false, dirty_ = false;
     Snapshot base_, view_;
+    int liveLevel_ = 0;                                 // from the addon this run, else remembered in the journal
+    bool liveNow_ = false;
     std::string me_, logZone_;
     std::map<long long, std::vector<std::string>> liveCounts_;
     std::map<long long, long long> settled_;            // quest -> time of live counts
