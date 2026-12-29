@@ -14,6 +14,8 @@
 #include <map>
 #include <memory>
 #include <sstream>
+#include <utility>
+#include <vector>
 
 #include "imgui.h"
 #include "backends/imgui_impl_opengl3.h"
@@ -22,6 +24,7 @@
 #include "bot_router.hpp"
 #include "setup_prompts.hpp"
 #include "combat_log.hpp"
+#include "pixel_bridge.hpp"
 #include "answers_writer.hpp"
 #include "chat_bridge.hpp"
 #include "dock.hpp"
@@ -60,6 +63,124 @@ const ImVec4 kGreen = rgb(0x8f, 0xbf, 0x6a);
 ImU32 col(const ImVec4& c, float alphaMul = 1.0f) {
     return ImGui::ColorConvertFloat4ToU32(ImVec4(c.x, c.y, c.z, c.w * alphaMul));
 }
+
+
+// Background opacity and text brightness for the current frame. The window uses
+// per-pixel alpha; only backgrounds fade, text keeps its alpha.
+float gBgAlpha = 1.0f;
+float gTextBright = 1.0f;
+
+// Separates text from shapes: shape vertices all use the atlas white pixel.
+// Backgrounds get the opacity; text gets the brightness plus a 1 px dark
+// shadow copy drawn underneath so it reads over bright terrain.
+void finishDrawData(ImDrawData* dd) {
+    if (!dd) return;
+    const ImVec2 white = ImGui::GetIO().Fonts->TexUvWhitePixel;
+    auto isWhite = [&](const ImVec2& uv) {
+        return std::fabs(uv.x - white.x) < 1e-6f && std::fabs(uv.y - white.y) < 1e-6f;
+    };
+    auto alphaOf = [](ImU32 c) { return (c >> IM_COL32_A_SHIFT) & 0xFF; };
+    for (int n = 0; n < dd->CmdListsCount; ++n) {
+        ImDrawList* dl = dd->CmdLists[n];
+        const int origVtx = dl->VtxBuffer.Size;
+        std::vector<ImDrawVert> shadowVerts;
+        std::vector<std::vector<ImDrawIdx>> shadowIdx(dl->CmdBuffer.Size);
+        std::vector<bool> isText(origVtx, false);
+        for (int c = 0; c < dl->CmdBuffer.Size; ++c) {
+            const ImDrawCmd& cmd = dl->CmdBuffer[c];
+            if (cmd.UserCallback) continue;
+            for (unsigned int e = cmd.IdxOffset; e + 2 < cmd.IdxOffset + cmd.ElemCount; e += 3) {
+                const ImDrawIdx idx[3] = {dl->IdxBuffer[e], dl->IdxBuffer[e + 1], dl->IdxBuffer[e + 2]};
+                bool text = false;
+                for (ImDrawIdx k : idx) {
+                    if (!isWhite(dl->VtxBuffer[cmd.VtxOffset + k].uv)) text = true;
+                }
+                if (!text) continue;
+                for (ImDrawIdx k : idx) {
+                    const ImDrawIdx gi = static_cast<ImDrawIdx>(cmd.VtxOffset + k);
+                    isText[gi] = true;
+                    ImDrawVert sv = dl->VtxBuffer[gi];
+                    sv.pos.x += 1.0f;
+                    sv.pos.y += 1.0f;
+                    sv.col = IM_COL32(0, 0, 0, static_cast<int>(alphaOf(sv.col) * 0.75f));
+                    shadowIdx[c].push_back(static_cast<ImDrawIdx>(origVtx + shadowVerts.size()));
+                    shadowVerts.push_back(sv);
+                }
+            }
+        }
+        for (int v = 0; v < origVtx; ++v) {
+            ImDrawVert& vt = dl->VtxBuffer[v];
+            if (!isText[v]) {
+                const ImU32 a = static_cast<ImU32>(alphaOf(vt.col) * gBgAlpha + 0.5f);
+                vt.col = (vt.col & ~(0xFFu << IM_COL32_A_SHIFT)) | (a << IM_COL32_A_SHIFT);
+            } else {
+                const ImU32 r = static_cast<ImU32>(((vt.col >> IM_COL32_R_SHIFT) & 0xFF) * gTextBright);
+                const ImU32 g = static_cast<ImU32>(((vt.col >> IM_COL32_G_SHIFT) & 0xFF) * gTextBright);
+                const ImU32 b = static_cast<ImU32>(((vt.col >> IM_COL32_B_SHIFT) & 0xFF) * gTextBright);
+                vt.col = (vt.col & (0xFFu << IM_COL32_A_SHIFT)) | (r << IM_COL32_R_SHIFT) |
+                         (g << IM_COL32_G_SHIFT) | (b << IM_COL32_B_SHIFT);
+            }
+        }
+        if (shadowVerts.empty()) continue;
+        for (const auto& sv : shadowVerts) dl->VtxBuffer.push_back(sv);
+        std::vector<ImDrawIdx> out;
+        std::vector<std::pair<unsigned int, unsigned int>> ranges;
+        for (int c = 0; c < dl->CmdBuffer.Size; ++c) {
+            const ImDrawCmd& cmd = dl->CmdBuffer[c];
+            const unsigned int start = static_cast<unsigned int>(out.size());
+            out.insert(out.end(), shadowIdx[c].begin(), shadowIdx[c].end());
+            if (!cmd.UserCallback) {
+                for (unsigned int e = cmd.IdxOffset; e < cmd.IdxOffset + cmd.ElemCount; ++e) out.push_back(dl->IdxBuffer[e]);
+            }
+            ranges.push_back({start, static_cast<unsigned int>(out.size()) - start});
+        }
+        dl->IdxBuffer.resize(static_cast<int>(out.size()));
+        for (std::size_t i = 0; i < out.size(); ++i) dl->IdxBuffer[static_cast<int>(i)] = out[i];
+        for (int c = 0; c < dl->CmdBuffer.Size; ++c) {
+            dl->CmdBuffer[c].IdxOffset = ranges[c].first;
+            dl->CmdBuffer[c].ElemCount = ranges[c].second;
+        }
+    }
+}
+
+
+#if defined(__linux__)
+#include <dlfcn.h>
+// SDL picks a 24-bit visual even when GL alpha is requested, and a 24-bit
+// window has no alpha channel, so the compositor shows it opaque. Ask SDL for
+// a 32-bit TrueColor visual so per-pixel alpha reaches the compositor.
+void preferArgbVisual() {
+    struct Vis { void* visual; unsigned long visualid; int screen; int depth; int klass;
+                 unsigned long r, g, b; int cmap; int bits; };
+    void* lib = dlopen("libX11.so.6", RTLD_LAZY);
+    if (!lib) return;
+    using OpenFn = void* (*)(const char*);
+    using InfoFn = Vis* (*)(void*, long, Vis*, int*);
+    using FreeFn = int (*)(void*);
+    using CloseFn = int (*)(void*);
+    auto openDisplay = reinterpret_cast<OpenFn>(dlsym(lib, "XOpenDisplay"));
+    auto getInfo = reinterpret_cast<InfoFn>(dlsym(lib, "XGetVisualInfo"));
+    auto freeFn = reinterpret_cast<FreeFn>(dlsym(lib, "XFree"));
+    auto closeDisplay = reinterpret_cast<CloseFn>(dlsym(lib, "XCloseDisplay"));
+    if (!openDisplay || !getInfo || !freeFn || !closeDisplay) return;
+    void* dpy = openDisplay(nullptr);
+    if (!dpy) return;
+    Vis templ{};
+    templ.depth = 32;
+    templ.klass = 4;  // TrueColor
+    int n = 0;
+    Vis* list = getInfo(dpy, 0x04 | 0x08, &templ, &n);  // VisualDepthMask | VisualClassMask
+    if (list && n > 0) {
+        char id[32];
+        std::snprintf(id, sizeof(id), "0x%lx", list[0].visualid);
+        SDL_SetHint(SDL_HINT_VIDEO_X11_WINDOW_VISUALID, id);
+    }
+    if (list) freeFn(list);
+    closeDisplay(dpy);
+}
+#endif
+
+
 
 void applyTheme(float surfaceAlpha) {
     ImGuiStyle& s = ImGui::GetStyle();
@@ -265,6 +386,7 @@ struct App {
     double copiedUntil = 0.0;
 
     float opacity = 0.90f;
+    float textBrightness = 1.0f;
     bool collapsed = false;
     bool contextOpen = false;
     bool showOpacity = false;
@@ -323,8 +445,9 @@ void refreshSources(App& app, bool force, double nowSeconds) {
         app.foreverDir = d.foreverDir;
         app.tail = d.foreverDir.empty() ? nullptr
                                         : std::make_unique<CombatLogTail>(d.foreverDir / "Logs");
-        app.chatLog = d.foreverDir.empty() ? nullptr
-                                           : std::make_unique<ChatLogTail>(d.foreverDir / "Logs" / "WoWChatLog.txt");
+        if (!d.foreverDir.empty()) {
+            app.answersStore.loadIfPresent(d.foreverDir / "Interface" / "AddOns" / "HermesVale" / "Answers.lua");
+        }
         app.snapshotPath.clear();
     }
     const fs::path newest = d.snapshots.empty() ? fs::path() : d.snapshots.front();
@@ -411,72 +534,92 @@ const BotProfile& botForGameQuestion(App& app, const std::string& id) {
 // Chat-log bridge: tagged questions that reach Logs/WoWChatLog.txt (for
 // example from a custom channel) are routed to the chosen persona. The HUD
 // input box, focused by the show/hide hotkey, is the primary way to ask.
-void pollGameChat(App& app) {
-    if (!app.chatLog) return;
-    const std::vector<std::string> lines = app.chatLog->poll();
-    const std::string own = app.hasSnapshot ? app.snapshot.name : std::string();
-    for (const auto& line : lines) {
-        GameControl ctrl;
-        if (parseChatLogControl(line, own, ctrl)) {
-            switch (ctrl.kind) {
-                case GameControlKind::PanelOpen:
-                    app.dockPanelOpen = true;
-                    if (ctrl.dockRect.valid) app.dockRect = ctrl.dockRect;
-                    app.lastDockPoll = -10.0;
-                    std::cout << "dock: panel opened" << (ctrl.dockRect.valid ? " (rect updated)" : "") << std::endl;
-                    break;
-                case GameControlKind::PanelClose:
-                    app.dockPanelOpen = false;
-                    app.lastDockPoll = -10.0;
-                    std::cout << "dock: panel closed" << std::endl;
-                    break;
-                case GameControlKind::DockOn:
-                    app.dockEnabled = true;
-                    if (ctrl.dockRect.valid) app.dockRect = ctrl.dockRect;
-                    app.lastDockPoll = -10.0;
-                    std::cout << "dock: enabled" << std::endl;
-                    break;
-                case GameControlKind::DockOff:
-                    app.dockEnabled = false;
-                    app.lastDockPoll = -10.0;
-                    std::cout << "dock: disabled" << std::endl;
-                    break;
-                case GameControlKind::Nudge:
-                    app.dockOffsetX = ctrl.nudgeX;
-                    app.dockOffsetY = ctrl.nudgeY;
-                    app.lastDockPoll = -10.0;
-                    std::cout << "dock: nudge set to " << app.dockOffsetX << "," << app.dockOffsetY << std::endl;
-                    break;
-                case GameControlKind::None:
-                    break;
-            }
-            continue;
+// Pixel bridge: the addon paints questions and dock markers as colour cells
+// along the top edge of the WoW client. Read-only screen capture, no input.
+const BotProfile& botForPixelIndex(App& app, std::uint8_t index) {
+    if (index >= 1) {
+        std::vector<const BotProfile*> ordered;
+        for (const auto& b : app.config.bots) {
+            if (b.id == app.config.activeBot && b.kind != BotKind::Demo) ordered.push_back(&b);
         }
-        GameQuestion q;
-        if (!parseChatLogQuestion(line, own, q)) continue;
-        if (!q.tag.empty() && !app.seenGameTags.insert(q.tag).second) continue;
-        const BotProfile& bot = botForGameQuestion(app, q.bot);
-        const double nowSec = static_cast<double>(SDL_GetTicks64()) / 1000.0;
-        app.chat.push_back({ChatEntry::Who::User, "You (in game)", q.question, false, 0, {}, {}, 0.0, true});
-        const std::uint64_t id = app.worker->ask(bot, q.question, currentContext(app), app.lookupConfig(), app.config.discord);
-        app.pendingGameAsks[id] = App::PendingGameAsk{q.tag, bot.id, bot.name, q.question};
-        app.chat.push_back({ChatEntry::Who::Bot, bot.name, "", true, id, {}, {}, nowSec, true});
-        app.scrollToBottom = true;
-        app.dockScrollToBottom = true;
-        app.gameQuestionSeen = true;
-        if (q.dockRect.valid) {
-            app.dockRect = q.dockRect;
-            app.dockPanelOpen = true;
-            app.lastDockPoll = -10.0;
+        for (const auto& b : app.config.bots) {
+            if (b.id != app.config.activeBot && b.kind != BotKind::Demo) ordered.push_back(&b);
         }
-        if (!app.dockEnabled || !app.dockRect.valid) {
-            app.showForGameQuestion = true;
-        }
-        std::cout << "chat-bridge: question from game"
-                  << (q.tag.empty() ? "" : " [#" + q.tag + "]")
-                  << (q.dockRect.valid ? " [docked]" : "")
-                  << " -> " << bot.name << ": " << q.question << std::endl;
+        if (index <= ordered.size()) return *ordered[index - 1];
     }
+    return app.bot();
+}
+
+void pollGameChat(App& app) {
+    static PixelAssembler assembler;
+    static double lastCapture = -10.0;
+    static WowWindowInfo wow;
+    const double nowSec = static_cast<double>(SDL_GetTicks64()) / 1000.0;
+    if (nowSec - lastCapture < 0.066) return;
+    lastCapture = nowSec;
+    wow = queryWowWindow(nativeWindowId(app.window), app.dockWindow ? nativeWindowId(app.dockWindow) : 0);
+    if (!wow.found || !wow.visible) return;
+    RgbImage band;
+    if (!captureWowTopBand(wow.client, 96, band)) return;
+    PixelFrame frame;
+    if (!decodePixelStrip(band, frame)) return;
+    PixelMessage msg;
+    if (!assembler.feed(frame, msg)) return;
+
+    switch (msg.type) {
+        case PixelMsgType::PanelOpen:
+            app.dockPanelOpen = true;
+            if (msg.rect.valid) app.dockRect = msg.rect;
+            app.lastDockPoll = -10.0;
+            std::cout << "pixel-bridge: panel opened" << (msg.rect.valid ? " (rect updated)" : "") << std::endl;
+            return;
+        case PixelMsgType::PanelClose:
+            app.dockPanelOpen = false;
+            app.lastDockPoll = -10.0;
+            std::cout << "pixel-bridge: panel closed" << std::endl;
+            return;
+        case PixelMsgType::DockOn:
+            app.dockEnabled = true;
+            if (msg.rect.valid) app.dockRect = msg.rect;
+            app.lastDockPoll = -10.0;
+            std::cout << "pixel-bridge: dock enabled" << std::endl;
+            return;
+        case PixelMsgType::DockOff:
+            app.dockEnabled = false;
+            app.lastDockPoll = -10.0;
+            std::cout << "pixel-bridge: dock disabled" << std::endl;
+            return;
+        case PixelMsgType::Nudge:
+            app.dockOffsetX = msg.nudgeX;
+            app.dockOffsetY = msg.nudgeY;
+            app.lastDockPoll = -10.0;
+            std::cout << "pixel-bridge: dock nudge " << msg.nudgeX << "," << msg.nudgeY << std::endl;
+            return;
+        case PixelMsgType::Question:
+            break;
+    }
+    if (msg.text.empty()) return;
+    const BotProfile& bot = botForPixelIndex(app, msg.bot);
+    app.chat.push_back({ChatEntry::Who::User, "You (in game)", msg.text, false, 0, {}, {}, 0.0, true});
+    const std::uint64_t id = app.worker->ask(bot, msg.text, currentContext(app), app.lookupConfig(), app.config.discord);
+    char tag[8];
+    std::snprintf(tag, sizeof(tag), "%02x", static_cast<unsigned>(msg.seq));
+    app.pendingGameAsks[id] = App::PendingGameAsk{tag, bot.id, bot.name, msg.text};
+    app.chat.push_back({ChatEntry::Who::Bot, bot.name, "", true, id, {}, {}, nowSec, true});
+    app.scrollToBottom = true;
+    app.dockScrollToBottom = true;
+    app.gameQuestionSeen = true;
+    if (msg.rect.valid) {
+        app.dockRect = msg.rect;
+        app.dockPanelOpen = true;
+        app.lastDockPoll = -10.0;
+    }
+    if (!app.dockEnabled || !app.dockRect.valid) {
+        app.showForGameQuestion = true;
+    }
+    std::cout << "pixel-bridge: question from game [#" << tag << "]"
+              << (msg.rect.valid ? " [docked]" : "")
+              << " -> " << bot.name << ": " << msg.text << std::endl;
 }
 
 void collectReplies(App& app) {
@@ -583,6 +726,37 @@ void drawEmblem(ImDrawList* dl, ImVec2 c, float r) {
 
 constexpr float kHeaderH = 46.0f;
 constexpr float kPad = 12.0f;
+
+// Rewrites or appends one top-level key in config.ini, keeping everything else.
+void saveDisplaySetting(App& app, const std::string& key, int percent) {
+    if (app.configSource.empty()) return;
+    std::ifstream in(app.configSource);
+    std::vector<std::string> lines;
+    std::string line;
+    bool done = false;
+    while (std::getline(in, line)) {
+        std::string t = line;
+        const auto eq = t.find(0x3d);
+        std::string k = eq == std::string::npos ? "" : t.substr(0, eq);
+        while (!k.empty() && (k.back() == 32 || k.back() == 9)) k.pop_back();
+        const auto b = k.find_first_not_of(" 	");
+        if (b != std::string::npos) k = k.substr(b);
+        if (!done && k == key && !t.empty() && t[0] != 0x5b) {
+            lines.push_back(key + " = " + std::to_string(percent));
+            done = true;
+        } else {
+            lines.push_back(line);
+        }
+        if (!done && !t.empty() && t[0] == 0x5b) {  // first section: insert before it
+            lines.insert(lines.end() - 1, key + " = " + std::to_string(percent));
+            done = true;
+        }
+    }
+    in.close();
+    if (!done) lines.push_back(key + " = " + std::to_string(percent));
+    std::ofstream out(app.configSource, std::ios::trunc);
+    for (const auto& l : lines) out << l << "\n";
+}
 
 void drawHeader(App& app, ImFont* bold) {
     ImDrawList* dl = ImGui::GetWindowDrawList();
@@ -718,14 +892,23 @@ void drawHeader(App& app, ImFont* bold) {
         app.showOpacity = !app.showOpacity;
         if (app.showOpacity) ImGui::OpenPopup("##opacityPopup");
     }
-    ImGui::SetNextWindowPos(ImVec2(wp.x + ww - kPad - 190, wp.y + kHeaderH + 4));
+    ImGui::SetNextWindowPos(ImVec2(wp.x + ww - kPad - 200, wp.y + kHeaderH + 4));
     if (ImGui::BeginPopup("##opacityPopup")) {
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10, 10));
-        ImGui::TextDisabled("Opacity");
+        ImGui::TextDisabled("Background opacity");
         ImGui::SetNextItemWidth(160);
         float pct = app.opacity * 100.0f;
-        if (ImGui::SliderFloat("##op", &pct, 35.0f, 100.0f, "%.0f%%", ImGuiSliderFlags_AlwaysClamp))
+        if (ImGui::SliderFloat("##op", &pct, 20.0f, 100.0f, "%.0f%%", ImGuiSliderFlags_AlwaysClamp)) {
             app.opacity = pct / 100.0f;
+            saveDisplaySetting(app, "opacity", static_cast<int>(pct + 0.5f));
+        }
+        ImGui::TextDisabled("Text");
+        ImGui::SetNextItemWidth(160);
+        float tpct = app.textBrightness * 100.0f;
+        if (ImGui::SliderFloat("##tb", &tpct, 60.0f, 100.0f, "%.0f%%", ImGuiSliderFlags_AlwaysClamp)) {
+            app.textBrightness = tpct / 100.0f;
+            saveDisplaySetting(app, "text_brightness", static_cast<int>(tpct + 0.5f));
+        }
         ImGui::PopStyleVar();
         if (!app.showOpacity) ImGui::CloseCurrentPopup();
         ImGui::EndPopup();
@@ -1290,7 +1473,8 @@ int runHud(const HudOptions& opts) {
             app.configSource = cfgPath.string();
         }
         finalizeConfig(app.config);
-        app.opacity = std::clamp(app.config.opacity, 0.35f, 1.0f);
+        app.opacity = std::clamp(app.config.opacity, 0.20f, 1.0f);
+        app.textBrightness = std::clamp(app.config.textBrightness, 0.60f, 1.0f);
         app.watchMode = app.config.watchMode;
         for (std::size_t i = 0; i < app.config.bots.size(); ++i)
             if (app.config.bots[i].id == app.config.activeBot) app.activeBot = static_cast<int>(i);
@@ -1305,6 +1489,12 @@ int runHud(const HudOptions& opts) {
         app.watchMode = true;
     }
 
+#if defined(__linux__)
+    preferArgbVisual();
+    // GLX on some servers (Xvnc) rejects MIT-SHM presents for 32-bit windows.
+    // EGL presents them correctly. Keep GLX only if the user forces it off.
+    if (!SDL_getenv("SDL_VIDEO_X11_FORCE_EGL")) SDL_SetHint(SDL_HINT_VIDEO_X11_FORCE_EGL, "1");
+#endif
     if (SDL_Init(SDL_INIT_VIDEO) != 0) {
         std::fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
         return 1;
@@ -1374,7 +1564,6 @@ int runHud(const HudOptions& opts) {
     app.dockWindow = SDL_CreateWindow("HermesVale Dock", 0, 0, 320, 180, dockFlags);
     if (app.dockWindow) {
         makeWindowClickThrough(app.dockWindow);
-        SDL_SetWindowOpacity(app.dockWindow, 0.88f);
         SDL_GL_MakeCurrent(app.dockWindow, gl);
         app.dockImGui = ImGui::CreateContext();
         ImGui::SetCurrentContext(app.dockImGui);
@@ -1478,7 +1667,7 @@ int runHud(const HudOptions& opts) {
     }
 
     const auto startTime = Clock::now();
-    float lastOpacity = -1.0f;
+
     bool wasCollapsed = false;
     int frame = 0;
 
@@ -1549,10 +1738,6 @@ int runHud(const HudOptions& opts) {
             }
             wasCollapsed = app.collapsed;
         }
-        if (std::fabs(app.opacity - lastOpacity) > 0.001f) {
-            SDL_SetWindowOpacity(app.window, app.opacity);
-            lastOpacity = app.opacity;
-        }
 
         // Update docked click-through answer box over the in-game panel.
         if (app.dockWindow) {
@@ -1595,6 +1780,8 @@ int runHud(const HudOptions& opts) {
                 ImGui_ImplOpenGL3_NewFrame();
                 ImGui_ImplSDL2_NewFrame();
                 ImGui::NewFrame();
+                gBgAlpha = app.opacity;
+                gTextBright = app.textBrightness;
                 drawDockFrame(app, app.dockBold, elapsed);
                 ImGui::Render();
                 int ddw, ddh;
@@ -1602,6 +1789,7 @@ int runHud(const HudOptions& opts) {
                 glViewport(0, 0, ddw, ddh);
                 glClearColor(0, 0, 0, 0);
                 glClear(GL_COLOR_BUFFER_BIT);
+                finishDrawData(ImGui::GetDrawData());
                 ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
                 SDL_GL_SwapWindow(app.dockWindow);
                 SDL_GL_MakeCurrent(app.window, gl);
@@ -1616,6 +1804,8 @@ int runHud(const HudOptions& opts) {
         ImGui_ImplOpenGL3_NewFrame();
         ImGui_ImplSDL2_NewFrame();
         ImGui::NewFrame();
+        gBgAlpha = app.opacity;
+        gTextBright = app.textBrightness;
         applyTheme(1.0f);
         drawFrame(app, bold, elapsed);
         ImGui::Render();
@@ -1625,6 +1815,7 @@ int runHud(const HudOptions& opts) {
         glViewport(0, 0, dw, dh);
         glClearColor(0, 0, 0, 0);
         glClear(GL_COLOR_BUFFER_BIT);
+        finishDrawData(ImGui::GetDrawData());
         ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
         SDL_GL_SwapWindow(app.window);
     }

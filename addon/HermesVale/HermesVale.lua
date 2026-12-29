@@ -5,7 +5,7 @@
 -- No protected calls, no targeting, no network, and no link to the overlay
 -- beyond the SavedVariables file the overlay already reads.
 
-local VERSION = "0.2.0"
+local VERSION = "0.3.0"
 local PREFIX = "|cff57c7a6HermesVale|r: "
 
 -- Must match the overlay's default show/hide hotkey (hud_hotkey in config.ini).
@@ -341,7 +341,7 @@ function HV.TooltipLines()
 end
 
 function HV.PanelHint()
-    return "Press Enter to ask |cffffffff" .. HV.CurrentBot().name .. "|r in-game (/reload for reply) or |cffffffff" ..
+    return "Press Enter to ask |cffffffff" .. HV.CurrentBot().name .. "|r in-game; the answer appears over this panel. Or |cffffffff" ..
         HUD_HOTKEY .. "|r for instant HUD replies. Right-click minimap to switch bots."
 end
 
@@ -349,9 +349,8 @@ end
 
 local statusText
 
--- Outbound questions go over a private per-character custom chat channel with
--- a LoggingChat(false)/(true) flush so the HUD reads them from WoWChatLog.txt.
--- Inbound answers are written by the HUD to Answers.lua and loaded on /reload.
+-- Outbound questions and dock markers are painted as pixels (pixel bridge).
+-- Answers appear in the HUD's docked click-through box over this panel.
 function HV.BotIndex()
     local i = tonumber(db().bot) or 1
     local saved = db().botId
@@ -434,72 +433,180 @@ local function answerKey(a)
     return tostring(a.time or 0) .. ":" .. tostring(a.question or "")
 end
 
-function HV.ChannelInfo()
-    local name = safe(UnitName, "player") or "player"
-    local realm = safe(GetRealmName) or ""
-    local key = name .. "@" .. realm
-    if type(db().channels) ~= "table" then db().channels = {} end
-    local c = db().channels[key]
-    if type(c) ~= "table" or type(c.name) ~= "string" or c.name == "" then
-        local h1 = hash32(key .. ":hv:chan")
-        local h2 = hash32(key .. ":hv:pass:" .. tostring(safe(time) or 0))
-        c = {
-            name = string.format("hv%08x", h1),
-            password = string.format("%08x", h2),
-        }
-        db().channels[key] = c
+
+-- ---------------------------------------------------------------- pixel bridge
+-- Outbound questions and dock markers are painted as a strip of solid colour
+-- cells along the top edge of the screen. The HUD reads those pixels. No chat.
+
+local PB_CELL_PX = 8          -- target cell size in physical screen pixels
+local PB_PAGE_BYTES = 180     -- payload bytes per page
+local PB_PAGE_SECS = 0.45     -- how long each page stays on screen
+local PB_REPEAT = 2           -- repeat the whole page run so a missed poll still lands
+
+local function pbXor(a, b)
+    local r, bitv = 0, 1
+    while a > 0 or b > 0 do
+        if a % 2 ~= b % 2 then r = r + bitv end
+        a = math.floor(a / 2)
+        b = math.floor(b / 2)
+        bitv = bitv * 2
     end
-    return c.name, c.password
+    return r
 end
 
-function HV.HideChannel(chanName)
-    if type(chanName) ~= "string" or chanName == "" then return end
-    if type(ChatFrame_RemoveChannel) ~= "function" then return end
-    local n = tonumber(NUM_CHAT_WINDOWS) or 10
-    for i = 1, n do
-        local cf = _G["ChatFrame" .. i]
-        if cf then safe(ChatFrame_RemoveChannel, cf, chanName) end
+local function pbCrc16(bytes)
+    local crc = 0xFFFF
+    for i = 1, #bytes do
+        crc = pbXor(crc, bytes:byte(i) * 256)
+        for _ = 1, 8 do
+            if crc >= 0x8000 then
+                crc = pbXor((crc * 2) % 65536, 0x1021)
+            else
+                crc = (crc * 2) % 65536
+            end
+        end
     end
+    return crc
 end
 
-function HV.EnsureChannel()
-    local chanName, pass = HV.ChannelInfo()
-    local idx = safe(GetChannelName, chanName)
-    if type(idx) == "number" and idx > 0 then
-        HV.HideChannel(chanName)
-        return idx, chanName
-    end
-    if type(JoinChannelByName) == "function" then
-        safe(JoinChannelByName, chanName, pass)
-    elseif type(JoinTemporaryChannel) == "function" then
-        safe(JoinTemporaryChannel, chanName, pass)
-    end
-    HV.HideChannel(chanName)
-    idx = safe(GetChannelName, chanName)
-    return (type(idx) == "number" and idx or 0), chanName
+local function pbU16(v)
+    v = math.max(0, math.min(65535, math.floor(v or 0)))
+    return string.char(math.floor(v / 256), v % 256)
 end
 
-function HV.EnableChatLog()
-    if type(LoggingChat) ~= "function" then return false end
-    if not safe(LoggingChat) then safe(LoggingChat, true) end
-    return safe(LoggingChat) and true or false
+function HV.PixelRectBytes()
+    local nx, ny, nw, nh = HV.ResultsRectNormalized()
+    if not nx or not HV.DockEnabled() then
+        return pbU16(0xFFFF) .. pbU16(0xFFFF) .. pbU16(0xFFFF) .. pbU16(0xFFFF)
+    end
+    local function q(v) return math.max(0, math.min(10000, math.floor(v * 10000 + 0.5))) end
+    return pbU16(q(nx)) .. pbU16(q(ny)) .. pbU16(q(nw)) .. pbU16(q(nh))
 end
 
--- Toggle LoggingChat off then on to flush WoW's buffered Logs/WoWChatLog.txt
--- to disk. Also schedules a short deferred toggle for the echoed channel line.
-function HV.FlushChatLog(deferOnly)
-    if type(LoggingChat) ~= "function" then return false end
-    if not deferOnly then
-        safe(LoggingChat, false)
-        safe(LoggingChat, true)
+-- Builds one frame (header + payload + crc) as a byte string.
+function HV.PixelFrame(kind, seq, bot, page, pages, payload)
+    local body = string.char(0xB6, 0x47, 1, kind, seq % 256, bot % 256, page, pages, #payload) .. payload
+    local crc = pbCrc16(body)
+    return body .. pbU16(crc)
+end
+
+-- Frame bytes -> list of cell values 0..7, with the 4-white/4-black preamble.
+function HV.PixelCells(frame)
+    local cells = { 7, 7, 7, 7, 0, 0, 0, 0 }
+    local acc, bits = 0, 0
+    for i = 1, #frame do
+        acc = acc * 256 + frame:byte(i)
+        bits = bits + 8
+        while bits >= 3 do
+            bits = bits - 3
+            local div = 2 ^ bits
+            cells[#cells + 1] = math.floor(acc / div) % 8
+            acc = acc % div
+        end
     end
-    if C_Timer and C_Timer.After then
-        C_Timer.After(0.5, function()
-            safe(LoggingChat, false)
-            safe(LoggingChat, true)
-        end)
+    if bits > 0 then
+        cells[#cells + 1] = (acc * 2 ^ (3 - bits)) % 8
     end
-    return safe(LoggingChat) and true or false
+    return cells
+end
+
+local pbStrip, pbCells = nil, {}
+local pbQueue = {}
+local pbShowing = nil
+
+local function pbScale()
+    local s = UIParent and UIParent.GetEffectiveScale and safe(UIParent.GetEffectiveScale, UIParent)
+    if type(s) ~= "number" or s <= 0 then s = 1 end
+    return s
+end
+
+local function pbEnsureStrip()
+    if pbStrip or type(CreateFrame) ~= "function" then return pbStrip end
+    pbStrip = CreateFrame("Frame", "HermesValePixelStrip", UIParent)
+    pbStrip:SetFrameStrata("TOOLTIP")
+    if pbStrip.SetFrameLevel then pbStrip:SetFrameLevel(9000) end
+    pbStrip:SetPoint("TOPLEFT", UIParent, "TOPLEFT", 0, 0)
+    pbStrip:SetSize(UIParent:GetWidth() or 1024, 64)
+    if pbStrip.EnableMouse then pbStrip:EnableMouse(false) end
+    pbStrip:Hide()
+    return pbStrip
+end
+
+function HV.PixelPaint(cells)
+    local strip = pbEnsureStrip()
+    if not strip then return false end
+    local scale = pbScale()
+    local cell = PB_CELL_PX / scale
+    local screenW = type(GetScreenWidth) == "function" and safe(GetScreenWidth) or nil
+    if type(screenW) ~= "number" or screenW <= 0 then
+        screenW = UIParent.GetWidth and UIParent:GetWidth() or nil
+    end
+    if type(screenW) ~= "number" or screenW <= 0 then screenW = 1024 end
+    local cols = math.max(9, math.floor(screenW / cell))
+    local rows = math.ceil(#cells / cols)
+    strip:SetSize(screenW, rows * cell)
+    for i = 1, #cells do
+        local t = pbCells[i]
+        if not t then
+            t = strip:CreateTexture(nil, "OVERLAY")
+            pbCells[i] = t
+        end
+        local c = cells[i]
+        local r = (c >= 4) and 1 or 0
+        local g = (math.floor(c / 2) % 2 == 1) and 1 or 0
+        local b = (c % 2 == 1) and 1 or 0
+        t:SetColorTexture(r, g, b, 1)
+        local col = (i - 1) % cols
+        local row = math.floor((i - 1) / cols)
+        t:ClearAllPoints()
+        t:SetPoint("TOPLEFT", strip, "TOPLEFT", col * cell, -row * cell)
+        t:SetSize(cell, cell)
+        t:Show()
+    end
+    for i = #cells + 1, #pbCells do pbCells[i]:Hide() end
+    strip:Show()
+    return true
+end
+
+function HV.PixelClear()
+    if pbStrip then pbStrip:Hide() end
+end
+
+local function pbNextSeq()
+    db().pixelSeq = ((tonumber(db().pixelSeq) or 0) % 255) + 1
+    return db().pixelSeq
+end
+
+-- Queues a message; payload is split into pages.
+function HV.PixelSend(kind, botIndex, payload)
+    local seq = pbNextSeq()
+    payload = payload or ""
+    local pages = math.max(1, math.ceil(#payload / PB_PAGE_BYTES))
+    if pages > 255 then return false end
+    local run = {}
+    for p = 0, pages - 1 do
+        local chunk = payload:sub(p * PB_PAGE_BYTES + 1, (p + 1) * PB_PAGE_BYTES)
+        run[#run + 1] = HV.PixelCells(HV.PixelFrame(kind, seq, botIndex or 0, p, pages, chunk))
+    end
+    for _ = 1, PB_REPEAT do
+        for _, cells in ipairs(run) do pbQueue[#pbQueue + 1] = cells end
+    end
+    return true
+end
+
+function HV.PixelTick(elapsed)
+    if pbShowing then
+        pbShowing.left = pbShowing.left - (elapsed or 0)
+        if pbShowing.left > 0 then return end
+        pbShowing = nil
+    end
+    local cells = table.remove(pbQueue, 1)
+    if cells then
+        HV.PixelPaint(cells)
+        pbShowing = { left = PB_PAGE_SECS }
+    else
+        HV.PixelClear()
+    end
 end
 
 function HV.NextTag()
@@ -602,20 +709,13 @@ end
 
 -- Sends a tagged question over the private per-character channel and flushes
 -- Logs/WoWChatLog.txt so the HUD picks it up. Returns (statusMsg, sentBool).
+-- Paints a tagged question into the pixel strip. Returns (statusMsg, sentBool).
 function HV.SendQuestion(text)
     local q = trim(text)
     if q == "" then return nil, false end
-    HV.EnableChatLog()
-    local chanIdx, chanName = HV.EnsureChannel()
-    if chanIdx == 0 then
-        return "Joining private channel " .. chanName .. "... press Enter once more to send.", false
-    end
     local bot = HV.CurrentBot()
     local tag = HV.NextTag()
-    local rect = (HV.DockEnabled and HV.DockEnabled() and HV.EncodeResultsRect and HV.EncodeResultsRect()) or ""
-    local wire = "[HV:" .. bot.id .. "#" .. tag .. rect .. "] " .. q
-    safe(SendChatMessage, wire, "CHANNEL", nil, chanIdx)
-    HV.FlushChatLog()
+    HV.PixelSend(1, HV.BotIndex(), HV.PixelRectBytes() .. q)
     local pend = HV.PendingQuestions()
     pend[#pend + 1] = {
         tag = tag,
@@ -625,12 +725,12 @@ function HV.SendQuestion(text)
         askedAt = safe(time) or 0,
     }
     while #pend > 20 do table.remove(pend, 1) end
-    return "Sent to |cff57c7a6" .. bot.name .. "|r (#" .. tag .. "). " .. HV.AskStatus(bot.name), true
+    return "Sent to |cff57c7a6" .. bot.name .. "|r. The answer appears over this panel.", true
 end
 
 -- ---------------------------------------------------------------- panel
 
-local panel, searchBox, resultLines, answerText, getAnswerBtn
+local panel, searchBox, resultLines, answerText
 
 local function setShown(frame, shown)
     if not frame then return end
@@ -883,22 +983,22 @@ function HV.EncodeResultsRect(frameOverride)
     return string.format("@%d,%d,%d,%d", q10k(nx), q10k(ny), q10k(nw), q10k(nh))
 end
 
--- Sends a compact dock control marker on the private channel and flushes the chat log.
--- If joinIfNeeded is false, skips quietly when the channel has not been joined yet.
-function HV.SendControl(payload, joinIfNeeded)
-    if not payload or payload == "" then return false end
-    local chanIdx = 0
-    if joinIfNeeded then
-        HV.EnableChatLog()
-        chanIdx = HV.EnsureChannel()
-    elseif type(GetChannelName) == "function" then
-        local chanName = HV.ChannelInfo()
-        chanIdx = safe(GetChannelName, chanName) or 0
-    end
-    if not chanIdx or chanIdx == 0 then return false end
-    safe(SendChatMessage, "[HV:" .. payload .. "]", "CHANNEL", nil, chanIdx)
-    HV.FlushChatLog()
-    return true
+-- Sends a dock control message through the pixel strip.
+-- kind: 2 panel open, 3 panel close, 4 dock on, 5 dock off, 6 nudge.
+function HV.SendControl(kind, payload)
+    return HV.PixelSend(kind, 0, payload or "")
+end
+
+local function pbI16(v)
+    v = math.floor((tonumber(v) or 0) + 0.5)
+    if v < 0 then v = v + 65536 end
+    return string.char(math.floor(v / 256) % 256, v % 256)
+end
+
+function HV.SendPanelState(open)
+    if not HV.DockEnabled() and open then return false end
+    if open then return HV.SendControl(2, HV.PixelRectBytes()) end
+    return HV.SendControl(3, "")
 end
 
 local function stringHeight(fs, fallback)
@@ -1018,7 +1118,7 @@ local function makePanel()
     -- No heavy border: a faint one-pixel edge only, so the game shows through.
     if panel.SetBackdrop then
         safe(panel.SetBackdrop, panel, { edgeFile = "Interface\\Buttons\\WHITE8X8", edgeSize = 1 })
-        if panel.SetBackdropBorderColor then safe(panel.SetBackdropBorderColor, panel, 0.34, 0.78, 0.65, 0.25) end
+        if panel.SetBackdropBorderColor then safe(panel.SetBackdropBorderColor, panel, 0.85, 0.65, 0.34, 0.25) end
     end
 
     local title = panel:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
@@ -1083,20 +1183,10 @@ local function makePanel()
     setShown(answerText, false)
     panel.answerText = answerText
 
-    getAnswerBtn = CreateFrame("Button", "HermesValeGetAnswerButton", panel, "UIPanelButtonTemplate")
-    getAnswerBtn:SetSize(110, 22)
-    getAnswerBtn:SetText("Get answer")
-    getAnswerBtn:SetScript("OnClick", function()
-        db().reloadedForAnswer = true
-        safe(ReloadUI)
-    end)
-    setShown(getAnswerBtn, false)
-    panel.getAnswerBtn = getAnswerBtn
-
     panel:SetScript("OnHide", function()
         HV.MarkAnswersSeen()
         if HV.DockEnabled() then
-            HV.SendControl("panel=close", false)
+            HV.SendPanelState(false)
         end
     end)
 
@@ -1161,7 +1251,7 @@ local function makePanel()
         if line then
             line:SetSize(12 - i * 4, 1)
             line:SetPoint("BOTTOMRIGHT", grip, "BOTTOMRIGHT", -3 - i * 0, -3)
-            if line.SetColorTexture then line:SetColorTexture(0.34, 0.78, 0.65, 0.7) end
+            if line.SetColorTexture then line:SetColorTexture(0.85, 0.65, 0.34, 0.7) end
             if line.SetRotation then line:SetRotation(math.rad(45)) end
         end
     end
@@ -1192,7 +1282,7 @@ local function makePanel()
     HV.LayoutPanel()
     panel:SetScript("OnShow", function()
         if HV.DockEnabled() then
-            HV.SendControl("panel=open" .. HV.EncodeResultsRect(), false)
+            HV.SendPanelState(true)
         end
     end)
     return panel
@@ -1232,7 +1322,7 @@ end
 
 local function placeButton(angle)
     if not (mmButton and Minimap) then return end
-    local a = math.rad(angle or 160)
+    local a = math.rad(angle or 200)
     local r = HV.MinimapRadius()
     mmButton:ClearAllPoints()
     mmButton:SetPoint("CENTER", Minimap, "CENTER", math.cos(a) * r, math.sin(a) * r)
@@ -1306,11 +1396,11 @@ local function makeMinimapButton()
         if GameTooltip then GameTooltip:Hide() end
     end)
 
-    placeButton(db().minimapAngle or 160)
+    placeButton(db().minimapAngle or 200)
     setShown(mmButton, not db().minimapHidden)
     -- Follow minimap size changes (scale, zoom layouts) so the button stays on the edge.
     if Minimap.HookScript then
-        safe(Minimap.HookScript, Minimap, "OnSizeChanged", function() placeButton(db().minimapAngle or 160) end)
+        safe(Minimap.HookScript, Minimap, "OnSizeChanged", function() placeButton(db().minimapAngle or 200) end)
     end
     return mmButton
 end
@@ -1319,7 +1409,7 @@ function HV.SetMinimapHidden(hidden)
     local b = makeMinimapButton()
     db().minimapHidden = hidden and true or false
     if b then
-        placeButton(db().minimapAngle or 160)
+        placeButton(db().minimapAngle or 200)
         setShown(b, not hidden)
     end
     if showBox and showBox.SetChecked then showBox:SetChecked(not hidden) end
@@ -1389,17 +1479,17 @@ local function handleCommand(msg)
         sub = string.lower(sub or "")
         if sub == "on" then
             HV.SetDockEnabled(true)
-            HV.SendControl("dock=on" .. HV.EncodeResultsRect(), true)
+            HV.SendControl(4, HV.PixelRectBytes())
             print(PREFIX .. "docked answer box enabled.")
         elseif sub == "off" then
             HV.SetDockEnabled(false)
-            HV.SendControl("dock=off", true)
-            print(PREFIX .. "docked answer box disabled (use Get answer to reload).")
+            HV.SendControl(5, "")
+            print(PREFIX .. "docked answer box disabled.")
         elseif sub == "nudge" then
             local xs, ys = trim(args):match("^(%S+)%s+(%S+)$")
             local nx, ny = HV.SetDockOffset(xs, ys)
             if nx then
-                HV.SendControl("nudge=" .. nx .. "," .. ny, true)
+                HV.SendControl(6, pbI16(nx) .. pbI16(ny))
                 print(PREFIX .. "dock nudge set to " .. nx .. ", " .. ny .. " px.")
             else
                 local cx, cy = HV.DockOffset()
@@ -1455,51 +1545,28 @@ local function scheduleSnapshot(reason)
     end
 end
 
-local flushPending = false
 frame:RegisterEvent("PLAYER_LOGIN")
 frame:RegisterEvent("PLAYER_ENTERING_WORLD")
 frame:RegisterEvent("ZONE_CHANGED_NEW_AREA")
 frame:RegisterEvent("QUEST_LOG_UPDATE")
 frame:RegisterEvent("PLAYER_LOGOUT")
-frame:RegisterEvent("CHAT_MSG_CHANNEL")
 
-frame:SetScript("OnEvent", function(_, event, arg1)
+frame:SetScript("OnEvent", function(_, event)
     if event == "PLAYER_LOGOUT" then
         snapshot("logout")
-    elseif event == "CHAT_MSG_CHANNEL" then
-        if type(arg1) == "string" and arg1:sub(1, 5) == "[HV:" and not flushPending then
-            flushPending = true
-            if C_Timer and C_Timer.After then
-                C_Timer.After(0.1, function()
-                    flushPending = false
-                    safe(LoggingChat, false)
-                    safe(LoggingChat, true)
-                end)
-            else
-                flushPending = false
-                safe(LoggingChat, false)
-                safe(LoggingChat, true)
-            end
-        end
     elseif event == "PLAYER_LOGIN" then
         scheduleSnapshot("login")
         if db().layout ~= 5 then
             db().layout = 5
             db().minimapHidden = false
         end
-        HV.EnableChatLog()
-        HV.EnsureChannel()
-        local newCount = HV.SyncAnswers()
         makeMinimapButton()
         makePanel()
         if showBox and showBox.SetChecked then showBox:SetChecked(not db().minimapHidden) end
-        if db().reloadedForAnswer then
-            db().reloadedForAnswer = false
-            HV.TogglePanel(true)
-        end
-        local extra = newCount > 0 and (" (" .. newCount .. " new answer" .. (newCount == 1 and "" or "s") .. ")") or ""
-        print(PREFIX .. "v" .. VERSION .. " loaded" .. extra .. ". Click the HermesVale minimap button or type /hv. HUD: " .. HUD_HOTKEY .. ".")
+        print(PREFIX .. "v" .. VERSION .. " loaded. Click the HermesVale minimap button or type /hv. HUD: " .. HUD_HOTKEY .. ".")
     else
         scheduleSnapshot(event)
     end
 end)
+
+frame:SetScript("OnUpdate", function(_, elapsed) HV.PixelTick(elapsed) end)

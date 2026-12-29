@@ -279,9 +279,12 @@ bool parseAppConfig(const std::string& text, AppConfig& out, std::string& error)
             continue;
         }
 
-        if (key == "opacity") {
+        if (key == "text_brightness") {
+            const float t = std::strtof(value.c_str(), nullptr);
+            if (t > 0.0f) out.textBrightness = std::clamp(t > 1.0f ? t / 100.0f : t, 0.60f, 1.0f);
+        } else if (key == "opacity") {
             const float o = std::strtof(value.c_str(), nullptr);
-            if (o > 0.0f) out.opacity = std::clamp(o > 1.0f ? o / 100.0f : o, 0.35f, 1.0f);
+            if (o > 0.0f) out.opacity = std::clamp(o > 1.0f ? o / 100.0f : o, 0.20f, 1.0f);
         } else if (key == "active_bot" || key == "default_bot" || key == "bot") {
             out.activeBot = value;
         } else if (key == "wow_root") {

@@ -50,6 +50,7 @@ struct AppConfig {
     std::vector<BotProfile> bots;
     std::string activeBot;     // id
     float opacity = 0.90f;
+    float textBrightness = 1.0f;
     std::string wowRoot;
     bool watchMode = false;    // opt-in proactive Watch; off by default
     bool autoWowhead = true;

@@ -2,6 +2,8 @@
 
 A lean, read-only **World of Warcraft: Forever** companion addon and desktop HUD wired directly to your local **Hermes Agent** (with Discord as an optional fallback). Sister project to [BlackGrok Mountain](https://github.com/noblebrown-69/BlackGrok-Mountain) — designed to sit cleanly alongside it in the same WoW client with zero collisions.
 
+> **Status: v0.3.0.** Questions leave the game through a pixel strip the HUD reads from the WoW window, because WoW Forever stopped writing the chat log. The chat-channel send path, the **Get answer** button, and `ReloadUI()` are gone. The opacity slider fades only backgrounds; a separate **Text** slider (60-100%, default 100, `text_brightness` in `config.ini`) sets text brightness, and text keeps a light dark shadow. Answers still appear in the docked click-through box over the in-game panel.
+
 ## Why HermesVale?
 
 - **Direct localhost wiring (`kind = hermes_local`)**: Talks straight to your local Hermes Agent Gateway API (`http://127.0.0.1:8642/p/<profile>/v1/chat/completions`) with your agent's full `SOUL.md`, memory, skills, tools, and session continuity (`X-Hermes-Session-Id`) — no Discord round-trip or external API fees. Also supports `hermes chat -Q --oneshot` CLI mode if you don't run the gateway API.
