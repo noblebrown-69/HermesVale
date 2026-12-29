@@ -100,12 +100,11 @@ bool parseReview(const std::string& text, Review& out) {
     out.verdict = Verdict::None;
     out.correction.clear();
     out.note.clear();
-    std::string* open = nullptr;
     std::istringstream in(text);
     std::string line;
     while (std::getline(in, line)) {
         const std::string l = trim(line);
-        if (l.empty() || l.rfind("\x60\x60\x60", 0) == 0) { open = nullptr; continue; }
+        if (l.empty() || l.rfind("\x60\x60\x60", 0) == 0) continue;
         // Tolerate a leading mention, tag, bullet or bold markup.
         std::string k = l;
         for (;;) {
@@ -130,10 +129,9 @@ bool parseReview(const std::string& text, Review& out) {
             if (w == "OK") out.verdict = Verdict::Ok;
             else if (w == "MINOR") out.verdict = Verdict::Minor;
             else if (w == "WRONG") out.verdict = Verdict::Wrong;
-            open = nullptr;
-        } else if (field("CORRECTION", v)) { out.correction = v; open = &out.correction; }
-        else if (field("NOTE-FOR-JAINA", v) || field("NOTE-FOR-BOT", v)) { out.note = v; open = &out.note; }
-        else if (open) *open += (open->empty() ? "" : " ") + l;
+        } else if (field("CORRECTION", v)) out.correction = v;
+        else if (field("NOTE-FOR-JAINA", v) || field("NOTE-FOR-BOT", v)) out.note = v;
+        // Any other line (such as the reviewer's own comment) is ignored: each field ends with its line.
     }
     for (std::string* f : {&out.correction, &out.note}) {
         const std::string u = upper(trim(*f, " .*-"));
@@ -392,6 +390,18 @@ void monitorSelfTest(const std::function<void(bool, const std::string&)>& check)
     check(parseReview("**VERDICT:** minor", v) && v.verdict == Verdict::Minor && v.correction.empty() && v.note.empty(), "monitor: optional fields may be missing");
     check(parseReview("verdict: ok\nNOTE-FOR-BOT: none", v) && v.verdict == Verdict::Ok && v.note.empty(), "monitor: NOTE-FOR-BOT alias, 'none' ignored");
     check(!parseReview("CORRECTION: Go west.", v) && !parseReview("VERDICT: MAYBE", v), "monitor: a valid VERDICT is required");
+    // Illidan's reply shape: three fields, then a two-line in-character comment.
+    check(parseReview("[HV#6d81a9] VERDICT: MINOR\nCORRECTION: Old Ironforge is not Redridge.\nNOTE-FOR-JAINA: Check where a quest takes place.\n"
+                      "Redridge, yes.\nBut do not haul an Ironforge grudge to the wrong mountains, champion.", v) &&
+          v.verdict == Verdict::Minor && v.correction == "Old Ironforge is not Redridge." && v.note == "Check where a quest takes place.",
+          "monitor: a two-line comment after the fields stays out of the correction and the note");
+    check(parseReview("VERDICT: WRONG\nCORRECTION: Go west.\nComment between the fields.\nNOTE-FOR-BOT: Check the map.\nAnother comment.", v) &&
+          v.correction == "Go west." && v.note == "Check the map.", "monitor: each field ends at the end of its line");
+    {
+        NoteQueue only;
+        only.add(v.note);
+        check(only.take("Illidan") == "Reviewer note (Illidan): Check the map.\n", "monitor: injected text is the NOTE-FOR-JAINA/NOTE-FOR-BOT line only");
+    }
 
     NoteQueue q;
     for (const char* n : {"one", "two", "three"}) q.add(n);
